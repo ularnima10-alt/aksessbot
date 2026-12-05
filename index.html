@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="uz" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Aksesuarlar</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#f4f4f8;--card:#fff;--tx:#14141f;--hint:#8a8a99;--pri:#7000ff;--pt:#fff;--line:#e8e8ef;--ok:#16a34a}
+[data-theme=dark]{--bg:#0f0f14;--card:#1a1a23;--tx:#f2f2f7;--hint:#8c8c9a;--pri:#8f4dff;--pt:#fff;--line:#2a2a36;--ok:#22c55e}
+*{box-sizing:border-box;margin:0;-webkit-tap-highlight-color:transparent}
+body{background:var(--bg);color:var(--tx);font-family:system-ui,sans-serif;padding:12px 12px 84px;min-height:100vh}
+h2{font-size:20px;margin:4px 0 12px}
+.top{display:flex;gap:8px;align-items:center;margin-bottom:10px}
+input,textarea{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--tx);font:inherit;outline:0}
+input:focus,textarea:focus{border-color:var(--pri)}
+.chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:10px}
+.chip{padding:7px 14px;border-radius:20px;background:var(--card);border:1px solid var(--line);white-space:nowrap;font-size:14px;cursor:pointer}
+.chip.on{background:var(--pri);color:var(--pt);border-color:var(--pri)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.card{background:var(--card);border-radius:16px;overflow:hidden;cursor:pointer}
+.card img{width:100%;aspect-ratio:1;object-fit:cover;display:block}
+.card .b{padding:8px 10px 10px;font-size:14px}.card small{color:var(--hint);display:block;margin:2px 0}
+.price{font-weight:700}.hint{color:var(--hint);font-size:13px}
+.btn{display:block;width:100%;padding:14px;border:0;border-radius:12px;background:var(--pri);color:var(--pt);font:600 16px system-ui;margin-top:12px;cursor:pointer}
+.btn.sec{background:var(--card);color:var(--tx);border:1px solid var(--line)}
+.btn:disabled{opacity:.5}
+.row{display:flex;gap:10px;background:var(--card);border-radius:14px;padding:10px;margin-bottom:10px;align-items:center}
+.row img{width:68px;height:68px;border-radius:10px;object-fit:cover}.row .m{flex:1;font-size:14px}
+.step{display:flex;align-items:center;gap:8px}.step button{width:30px;height:30px;border-radius:50%;border:1px solid var(--line);background:var(--bg);color:var(--tx);font-size:18px}
+.box{background:var(--card);border-radius:14px;padding:14px;margin-bottom:10px}
+.sum{display:flex;justify-content:space-between;margin:6px 0}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--card);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom,0)}
+nav div{flex:1;text-align:center;padding:9px 0;font-size:11px;color:var(--hint);cursor:pointer;position:relative}
+nav div b{display:block;font-size:20px;font-weight:400}nav div.on{color:var(--pri)}
+nav i{position:absolute;top:4px;left:55%;background:#ef4444;color:#fff;font-size:10px;border-radius:9px;padding:1px 5px;font-style:normal}
+.sheet{position:fixed;inset:0;background:var(--bg);overflow-y:auto;padding:12px;display:none;z-index:5}
+.sheet img.big{width:100%;max-height:50vh;object-fit:contain;border-radius:16px;background:var(--card)}
+.badge{display:inline-block;padding:4px 10px;border-radius:12px;background:var(--bg);font-size:13px;margin:4px 0}
+.dots{display:flex;gap:4px;margin:8px 0}.dots span{flex:1;height:4px;border-radius:2px;background:var(--line)}.dots span.f{background:var(--ok)}
+.toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:#222;color:#fff;padding:10px 16px;border-radius:20px;font-size:14px;display:none;z-index:9}
+.err{color:#ef4444;font-size:13px;margin-top:6px}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<nav id="nav"></nav>
+<div class="sheet" id="sheet"></div>
+<div class="toast" id="toast"></div>
+<script>
+const tg=window.Telegram.WebApp;tg.ready();tg.expand();
+const INIT=tg.initData,$=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fmt=n=>String(n).replace(/\B(?=(\d{3})+(?!\d))/g," ")+" so'm";
+const ls={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+let DATA={products:[],order_username:"uzmnv"},ME=null,cart=ls.get("cart",{}),promo=null,view="home",filter="Hammasi",q="",VM={};
+const api=(p,b={})=>fetch("/api/"+p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:INIT,...b})}).then(r=>r.json()).catch(()=>({error:"Tarmoq xatosi"}));
+function toast(t){const e=$("toast");e.textContent=t;e.style.display="block";clearTimeout(toast.t);toast.t=setTimeout(()=>e.style.display="none",2200)}
+function setTheme(t){document.documentElement.dataset.theme=t;ls.set("theme",t)}
+setTheme(ls.get("theme",tg.colorScheme==="dark"?"dark":"light"));
+const saveCart=()=>ls.set("cart",cart);
+const count=()=>Object.values(cart).reduce((a,b)=>a+b,0);
+
+async function load(){
+  try{DATA=await(await fetch("/api/products")).json()}catch(e){}
+  VM={};DATA.products.forEach(p=>p.variants.forEach(v=>VM[v.id]={p,v}));
+  Object.keys(cart).forEach(k=>{if(!VM[k])delete cart[k]});saveCart();
+  const r=await api("me");ME=r.user||null;render();
+}
+function go(v){view=v;render();window.scrollTo(0,0)}
+function render(){
+  $("nav").innerHTML=[["home","🏠","Asosiy"],["cart","🛒","Savat"],["orders","📦","Buyurtmalarim"],["me","👤","Profil"]]
+    .map(([k,i,t])=>`<div class="${view===k?"on":""}" onclick="go('${k}')"><b>${i}</b>${t}${k==="cart"&&count()?`<i>${count()}</i>`:""}</div>`).join("");
+  ({home:vHome,cart:vCart,orders:vOrders,me:vMe})[view]();
+}
+/* ---------- Asosiy ---------- */
+function vHome(){
+  const types=["Hammasi",...new Set(DATA.products.map(p=>p.type))];
+  $("app").innerHTML=`<div class="top"><input id="s" placeholder="🔍 Qidirish" value="${esc(q)}"></div><div class="chips">${types.map(t=>`<div class="chip ${t===filter?"on":""}" data-t="${esc(t)}">${esc(t)}</div>`).join("")}</div><div class="grid" id="g"></div>`;
+  $("s").oninput=e=>{q=e.target.value;grid()};
+  document.querySelectorAll(".chip").forEach(c=>c.onclick=()=>{filter=c.dataset.t;vHome()});
+  grid();
+}
+function grid(){
+  const l=DATA.products.filter(p=>(filter==="Hammasi"||p.type===filter)&&p.name.toLowerCase().includes(q.toLowerCase()));
+  $("g").innerHTML=l.length?l.map(p=>`<div class="card" onclick="openP(${p.id})"><img src="${p.variants[0].img}" loading="lazy"><div class="b">${esc(p.name)}<small>${esc(p.type)} · ${p.variants.length} xil</small><span class="price">${fmt(p.variants[0].price)}</span></div></div>`).join(""):`<p class="hint" style="grid-column:1/3;text-align:center;margin-top:40px">Tovar topilmadi</p>`;
+}
+function openP(id){
+  const p=DATA.products.find(x=>x.id===id);let cur=0;const s=$("sheet");s.style.display="block";
+  tg.BackButton.show();tg.BackButton.onClick(closeS);
+  const draw=()=>{const v=p.variants[cur];
+    s.innerHTML=`<img class="big" src="${v.img}"><h2 style="margin-top:12px">${esc(p.name)}</h2><div class="hint">${esc(p.type)}</div><div class="price" style="font-size:22px;margin:8px 0">${fmt(v.price)}</div><div class="hint">Rang:</div><div class="chips" id="vc"></div><button class="btn" id="add">🛒 Savatga qo'shish</button><button class="btn sec" onclick="closeS()">Orqaga</button>`;
+    p.variants.forEach((x,i)=>{const c=document.createElement("div");c.className="chip"+(i===cur?" on":"");c.textContent=x.color;c.onclick=()=>{cur=i;draw()};$("vc").appendChild(c)});
+    $("add").onclick=()=>{cart[v.id]=(cart[v.id]||0)+1;saveCart();render();toast("Savatga qo'shildi ✅")};
+  };draw();
+}
+function closeS(){$("sheet").style.display="none";tg.BackButton.hide();tg.BackButton.offClick(closeS)}
+/* ---------- Savat ---------- */
+function totals(){let sub=0;Object.entries(cart).forEach(([id,q])=>sub+=VM[id].v.price*q);const d=promo?Math.floor(sub*promo.percent/100):0;return{sub,d,total:sub-d}}
+function vCart(){
+  const ids=Object.keys(cart);
+  if(!ids.length){$("app").innerHTML=`<h2>Savat</h2><p class="hint" style="text-align:center;margin-top:50px">Savat bo'sh 🛒</p>`;return}
+  const t=totals();
+  $("app").innerHTML=`<h2>Savat</h2>${ids.map(id=>{const{p,v}=VM[id];return`<div class="row"><img src="${v.img}"><div class="m"><b>${esc(p.name)}</b><div class="hint">${esc(v.color)}</div><div class="price">${fmt(v.price*cart[id])}</div></div><div class="step"><button onclick="chg(${id},-1)">−</button>${cart[id]}<button onclick="chg(${id},1)">+</button></div></div>`}).join("")}
+  <div class="box"><div style="display:flex;gap:8px"><input id="pc" placeholder="🎟 Promo kod" value="${promo?esc(promo.code):""}"><button class="btn sec" style="width:auto;margin:0;padding:0 16px" onclick="applyPromo()">OK</button></div>
+  <div class="sum" style="margin-top:12px"><span class="hint">Tovarlar</span><span>${fmt(t.sub)}</span></div>
+  ${promo?`<div class="sum"><span class="hint">Chegirma (${promo.percent}%)</span><span style="color:var(--ok)">−${fmt(t.d)}</span></div>`:""}
+  <div class="sum"><b>Jami</b><b>${fmt(t.total)}</b></div></div>
+  <button class="btn" id="co">Rasmiylashtirish</button>`;
+  $("co").onclick=checkout;
+}
+function chg(id,d){cart[id]=(cart[id]||0)+d;if(cart[id]<=0)delete cart[id];saveCart();render()}
+async function applyPromo(){
+  const r=await api("promo",{code:$("pc").value});
+  if(r.ok){promo={code:r.code,percent:r.percent};toast(`Promo qo'llandi: −${r.percent}%`)}else{promo=null;toast(r.error||"Xato")}
+  render();
+}
+async function checkout(){
+  if(!ME){regFlow(checkout);return}
+  $("co").disabled=true;
+  const r=await api("order",{items:Object.entries(cart).map(([vid,qty])=>({vid,qty})),promo:promo&&promo.code});
+  if(r.ok){cart={};saveCart();promo=null;
+    $("app").innerHTML=`<div class="box" style="text-align:center;margin-top:40px"><div style="font-size:48px">✅</div><h2>Buyurtma #${r.id} yaratildi</h2><p class="hint">Botga qayting va yetkazib berish uchun <b>lokatsiyangizni</b> yuboring. Shundan so'ng buyurtma adminga yetadi.</p><button class="btn" onclick="tg.close()">Botga qaytish</button></div>`;render_nav_only()}
+  else{toast(r.error||"Xato");$("co").disabled=false}
+}
+function render_nav_only(){$("nav").querySelectorAll("i").forEach(e=>e.remove())}
+/* ---------- Ro'yxatdan o'tish ---------- */
+function regFlow(after){
+  const s=$("sheet");s.style.display="block";let phone="";
+  const step1=()=>{s.innerHTML=`<h2>Ro'yxatdan o'tish</h2><p class="hint" style="margin-bottom:10px">Telefon raqamingizni kiriting. Tasdiqlash kodi shu Telegram'ga yuboriladi.</p><input id="ph" type="tel" placeholder="+998 90 123 45 67" value="${esc(phone)}"><div class="err" id="er"></div><button class="btn" id="b1">Kod olish</button><button class="btn sec" onclick="$('sheet').style.display='none'">Bekor qilish</button>`;
+    $("b1").onclick=async()=>{phone=$("ph").value;$("b1").disabled=true;const r=await api("reg/send",{phone});if(r.ok)step2();else{$("er").textContent=r.error;$("b1").disabled=false}}};
+  const step2=()=>{s.innerHTML=`<h2>Kodni kiriting</h2><p class="hint" style="margin-bottom:10px">Bot sizga 5 xonali kod yubordi (Telegram chatida).</p><input id="cd" inputmode="numeric" maxlength="5" placeholder="•••••"><input id="nm" placeholder="Ismingiz" style="margin-top:10px"><div class="err" id="er"></div><button class="btn" id="b2">Tasdiqlash</button><button class="btn sec" id="bb">Orqaga</button>`;
+    $("bb").onclick=step1;
+    $("b2").onclick=async()=>{$("b2").disabled=true;const r=await api("reg/verify",{code:$("cd").value,name:$("nm").value});
+      if(r.ok){ME=r.user;s.style.display="none";toast("Akkaunt yaratildi ✅");render();after&&after()}else{$("er").textContent=r.error;$("b2").disabled=false}}};
+  step1();
+}
+/* ---------- Buyurtmalar ---------- */
+async function vOrders(){
+  $("app").innerHTML=`<h2>Buyurtmalarim</h2><p class="hint">Yuklanmoqda…</p>`;
+  if(!ME){$("app").innerHTML=`<h2>Buyurtmalarim</h2><p class="hint">Buyurtmalarni ko'rish uchun ro'yxatdan o'ting.</p><button class="btn" onclick="regFlow(()=>go('orders'))">Ro'yxatdan o'tish</button>`;return}
+  const r=await api("orders");if(view!=="orders")return;
+  const order=["new","collecting","delivering","ready"];
+  $("app").innerHTML=`<h2>Buyurtmalarim</h2>`+(r.orders&&r.orders.length?r.orders.map(o=>{const n=order.indexOf(o.status);
+    return`<div class="box"><div class="sum"><b>#${o.id}</b><span class="hint">${new Date(o.created*1000).toLocaleDateString("uz")}</span></div>
+    <div class="badge">${o.status_text}</div>
+    ${n>=0?`<div class="dots">${order.map((_,i)=>`<span class="${i<=n?"f":""}"></span>`).join("")}</div>`:""}
+    ${o.items.map(i=>`<div class="hint">${esc(i.name)} (${esc(i.color)}) × ${i.qty}</div>`).join("")}
+    <div class="sum" style="margin-top:6px"><span>Jami</span><b>${fmt(o.total)}</b></div></div>`}).join(""):`<p class="hint" style="text-align:center;margin-top:50px">Hali buyurtma yo'q</p>`)+`<button class="btn sec" onclick="vOrders()">🔄 Yangilash</button>`;
+}
+/* ---------- Profil + Yordam ---------- */
+function vMe(){
+  const dark=document.documentElement.dataset.theme==="dark";
+  $("app").innerHTML=`<h2>Profil</h2>
+  <div class="box">${ME?`<b>${esc(ME.name)}</b><div class="hint">${esc(ME.phone)}</div>`:`<p class="hint">Akkaunt yo'q</p><button class="btn" onclick="regFlow(()=>go('me'))">Ro'yxatdan o'tish</button>`}</div>
+  <div class="box"><div class="sum"><span>${dark?"🌙 Tungi rejim":"☀️ Kunduzgi rejim"}</span><button class="chip on" onclick="setTheme('${dark?"light":"dark"}');render()">Almashtirish</button></div></div>
+  <div class="box"><b>🆘 Yordam</b><p class="hint" style="margin:6px 0 10px">Savolingizni yozing, xabar adminga (@${esc(DATA.order_username)}) yetadi.</p><textarea id="ht" rows="4" placeholder="Xabaringiz…"></textarea><button class="btn" id="hs">Yuborish</button><button class="btn sec" onclick="tg.openTelegramLink('https://t.me/${esc(DATA.order_username)}')">@${esc(DATA.order_username)} ga yozish</button></div>`;
+  $("hs").onclick=async()=>{const r=await api("help",{text:$("ht").value});if(r.ok){$("ht").value="";toast("Yuborildi ✅")}else toast(r.error||"Xato")};
+}
+load();
+</script>
+</body>
+</html>
