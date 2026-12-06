@@ -53,7 +53,7 @@ const INIT=tg.initData,$=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fmt=n=>String(n).replace(/\B(?=(\d{3})+(?!\d))/g," ")+" so'm";
 const ls={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
-let DATA={products:[],order_username:"uzmnv"},ME=null,cart=ls.get("cart",{}),promo=null,view="home",filter="Hammasi",q="",VM={};
+let DATA={products:[],order_username:"uzmnv"},ME=null,BAL=0,PAY="card",GATE={},cart=ls.get("cart",{}),promo=null,view="home",filter="Hammasi",q="",VM={};
 const api=(p,b={})=>fetch("/api/"+p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:INIT,...b})}).then(r=>r.json()).catch(()=>({error:"Tarmoq xatosi"}));
 function toast(t){const e=$("toast");e.textContent=t;e.style.display="block";clearTimeout(toast.t);toast.t=setTimeout(()=>e.style.display="none",2200)}
 function setTheme(t){document.documentElement.dataset.theme=t;ls.set("theme",t)}
@@ -65,10 +65,16 @@ async function load(){
   try{DATA=await(await fetch("/api/products")).json()}catch(e){}
   VM={};DATA.products.forEach(p=>p.variants.forEach(v=>VM[v.id]={p,v}));
   Object.keys(cart).forEach(k=>{if(!VM[k])delete cart[k]});saveCart();
-  const r=await api("me");ME=r.user||null;render();
+  const r=await api("me");ME=r.user||null;BAL=r.balance||0;GATE=r;render();
 }
 function go(v){view=v;render();window.scrollTo(0,0)}
+function gate(){
+  const g=GATE||{};
+  if(g.blocked){$("nav").innerHTML="";$("app").innerHTML=`<div class="box" style="text-align:center;margin-top:60px"><div style="font-size:48px">🚫</div><h2>Siz bloklangansiz</h2></div>`;return true}
+  if(g.unsub&&g.unsub.length){$("nav").innerHTML="";$("app").innerHTML=`<div class="box" style="text-align:center;margin-top:40px"><div style="font-size:48px">📢</div><h2>Kechirasiz, siz kanallarga obuna bo'lmagansiz</h2><p class="hint">Do'kondan foydalanish uchun obuna bo'ling:</p>${g.unsub.map(c=>`<button class="btn sec" onclick="tg.openTelegramLink('${c.link}')">${esc(c.title)}</button>`).join("")}<button class="btn" onclick="load()">✅ Tekshirish</button></div>`;return true}
+  return false}
 function render(){
+  if(gate())return;
   $("nav").innerHTML=[["home","🏠","Asosiy"],["cart","🛒","Savat"],["orders","📦","Buyurtmalarim"],["me","👤","Profil"]]
     .map(([k,i,t])=>`<div class="${view===k?"on":""}" onclick="go('${k}')"><b>${i}</b>${t}${k==="cart"&&count()?`<i>${count()}</i>`:""}</div>`).join("");
   ({home:vHome,cart:vCart,orders:vOrders,me:vMe})[view]();
@@ -106,6 +112,7 @@ function vCart(){
   <div class="sum" style="margin-top:12px"><span class="hint">Tovarlar</span><span>${fmt(t.sub)}</span></div>
   ${promo?`<div class="sum"><span class="hint">Chegirma (${promo.percent}%)</span><span style="color:var(--ok)">−${fmt(t.d)}</span></div>`:""}
   <div class="sum"><b>Jami</b><b>${fmt(t.total)}</b></div></div>
+  <div class="box"><b>To'lov usuli</b><div class="chips" style="margin-top:8px"><div class="chip ${PAY==="card"?"on":""}" onclick="PAY='card';render()">💳 Karta o'tkazma</div><div class="chip ${PAY==="balance"?"on":""}" onclick="PAY='balance';render()">💰 Balans (${fmt(BAL)})</div></div>${PAY==="balance"&&BAL<t.total?`<div class="err">Balansingiz yetarli emas</div>`:""}</div>
   <button class="btn" id="co">Rasmiylashtirish</button>`;
   $("co").onclick=checkout;
 }
@@ -117,10 +124,12 @@ async function applyPromo(){
 }
 async function checkout(){
   if(!ME){regFlow(checkout);return}
+  const tt=totals().total;
+  if(PAY==="balance"&&BAL<tt){toast("Balansingiz yetarli emas");return}
   $("co").disabled=true;
-  const r=await api("order",{items:Object.entries(cart).map(([vid,qty])=>({vid,qty})),promo:promo&&promo.code});
-  if(r.ok){cart={};saveCart();promo=null;
-    $("app").innerHTML=`<div class="box" style="text-align:center;margin-top:40px"><div style="font-size:48px">✅</div><h2>Buyurtma #${r.id} yaratildi</h2><p class="hint">Botga qayting va yetkazib berish uchun <b>lokatsiyangizni</b> yuboring. Shundan so'ng buyurtma adminga yetadi.</p><button class="btn" onclick="tg.close()">Botga qaytish</button></div>`;render_nav_only()}
+  const r=await api("order",{items:Object.entries(cart).map(([vid,qty])=>({vid,qty})),promo:promo&&promo.code,pay:PAY});
+  if(r.ok){if(PAY==="balance")BAL-=tt;cart={};saveCart();promo=null;
+    $("app").innerHTML=`<div class="box" style="text-align:center;margin-top:40px"><div style="font-size:48px">✅</div><h2>Buyurtma #${r.id} yaratildi</h2><p class="hint">Botga qayting va <b>lokatsiyangizni</b> yuboring. ${PAY==="balance"?"Shundan so'ng buyurtma adminga yetadi.":"So'ng bot karta rekvizitlarini yuboradi: aynan shu summani o'tkazib, chekni botga yuboring."}</p><button class="btn" onclick="tg.close()">Botga qaytish</button></div>`;render_nav_only()}
   else{toast(r.error||"Xato");$("co").disabled=false}
 }
 function render_nav_only(){$("nav").querySelectorAll("i").forEach(e=>e.remove())}
@@ -152,10 +161,16 @@ async function vOrders(){
 function vMe(){
   const dark=document.documentElement.dataset.theme==="dark";
   $("app").innerHTML=`<h2>Profil</h2>
+  <div class="box"><div class="sum"><span>💰 Balans</span><b>${fmt(BAL)}</b></div><button class="btn" onclick="topup()">Balansni to'ldirish</button></div>
   <div class="box">${ME?`<b>${esc(ME.name)}</b><div class="hint">${esc(ME.phone)}</div>`:`<p class="hint">Akkaunt yo'q</p><button class="btn" onclick="regFlow(()=>go('me'))">Ro'yxatdan o'tish</button>`}</div>
   <div class="box"><div class="sum"><span>${dark?"🌙 Tungi rejim":"☀️ Kunduzgi rejim"}</span><button class="chip on" onclick="setTheme('${dark?"light":"dark"}');render()">Almashtirish</button></div></div>
   <div class="box"><b>🆘 Yordam</b><p class="hint" style="margin:6px 0 10px">Savolingizni yozing, xabar adminga (@${esc(DATA.order_username)}) yetadi.</p><textarea id="ht" rows="4" placeholder="Xabaringiz…"></textarea><button class="btn" id="hs">Yuborish</button><button class="btn sec" onclick="tg.openTelegramLink('https://t.me/${esc(DATA.order_username)}')">@${esc(DATA.order_username)} ga yozish</button></div>`;
   $("hs").onclick=async()=>{const r=await api("help",{text:$("ht").value});if(r.ok){$("ht").value="";toast("Yuborildi ✅")}else toast(r.error||"Xato")};
+}
+function topup(){
+  const s=$("sheet");s.style.display="block";
+  s.innerHTML=`<h2>Balansni to'ldirish</h2><p class="hint" style="margin-bottom:10px">Summani kiriting. Bot karta rekvizitlarini yuboradi, to'lab chekni botga yuborasiz.</p><input id="am" inputmode="numeric" placeholder="Masalan: 100000"><div class="err" id="er"></div><button class="btn" id="tb">Davom etish</button><button class="btn sec" onclick="$('sheet').style.display='none'">Bekor qilish</button>`;
+  $("tb").onclick=async()=>{$("tb").disabled=true;const r=await api("topup",{amount:$("am").value});if(r.ok)tg.close();else{$("er").textContent=r.error;$("tb").disabled=false}};
 }
 load();
 </script>
