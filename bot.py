@@ -711,17 +711,30 @@ async def backup_cmd(m: Message):
     BK["m"] = 0; await do_backup(); await m.answer("Zaxira yuborildi ✅")
 
 
+async def health(request): return web.Response(text="ok")
+
+async def keep_alive():
+    """Har 5 daqiqada o'z manziliga kirib, Render servisni uxlatib qo'ymasligi uchun."""
+    import aiohttp
+    url = WEBAPP_URL.rstrip("/") + "/health"
+    while True:
+        await asyncio.sleep(300)
+        try:
+            async with aiohttp.ClientSession() as ses: await ses.get(url, timeout=aiohttp.ClientTimeout(total=20))
+        except Exception: pass
+
+
 async def main():
     app = web.Application()
-    app.add_routes([web.get("/", index), web.get("/api/products", api_products), web.get("/img/{fid}", api_img),
+    app.add_routes([web.get("/", index), web.get("/health", health), web.get("/api/products", api_products), web.get("/img/{fid}", api_img),
                     web.post("/api/me", api_me), web.post("/api/reg/send", api_reg_send), web.post("/api/reg/verify", api_reg_verify),
                     web.post("/api/promo", api_promo), web.post("/api/order", api_order), web.post("/api/orders", api_orders),
                     web.post("/api/topup", api_topup), web.post("/api/help", api_help)])
     runner = web.AppRunner(app); await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    task = asyncio.create_task(backup_loop())
+    task = asyncio.create_task(backup_loop()); ka = asyncio.create_task(keep_alive())
     try: await dp.start_polling(bot)
     finally:
-        task.cancel(); await do_backup()
+        task.cancel(); ka.cancel(); await do_backup()
 
 asyncio.run(main())
