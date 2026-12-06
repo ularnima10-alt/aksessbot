@@ -1,13 +1,13 @@
 import os, re, io, json, hmac, hashlib, time, secrets, asyncio, sqlite3
 from urllib.parse import parse_qsl
 from aiohttp import web
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+from aiogram.types import (Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton as IB,
                            WebAppInfo, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove)
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -29,47 +29,137 @@ CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY, percent INTEGER);
 CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, tg_id INTEGER, items TEXT, subtotal INTEGER, discount INTEGER,
   total INTEGER, promo TEXT, status TEXT, lat REAL, lon REAL, created REAL);
 CREATE TABLE IF NOT EXISTS help(id INTEGER PRIMARY KEY, tg_id INTEGER, text TEXT, created REAL);
+CREATE TABLE IF NOT EXISTS tg_users(tg_id INTEGER PRIMARY KEY, name TEXT, username TEXT, joined REAL, blocked INTEGER DEFAULT 0, balance INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, tg_id INTEGER, kind TEXT, ref INTEGER, amount INTEGER, status TEXT, file_id TEXT, created REAL);
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS channels(chat TEXT PRIMARY KEY, title TEXT, link TEXT);
 """)
+for _s in ("ALTER TABLE orders ADD COLUMN pay TEXT DEFAULT 'card'", "ALTER TABLE orders ADD COLUMN paid INTEGER DEFAULT 0"):
+    try: db.execute(_s)
+    except sqlite3.OperationalError: pass
+db.commit()
 os.makedirs("cache", exist_ok=True)
 
-STATUS = {"awaiting_location": "📍 Lokatsiya kutilmoqda", "new": "🕐 Qabul qilindi",
-          "collecting": "📦 Buyurtma yig'ilyapti", "delivering": "🚚 Yetkazib berilyapti",
+STATUS = {"awaiting_location": "📍 Lokatsiya kutilmoqda", "awaiting_payment": "💳 To'lov kutilmoqda / tekshirilmoqda",
+          "new": "🕐 Qabul qilindi", "collecting": "📦 Buyurtma yig'ilyapti", "delivering": "🚚 Yetkazib berilyapti",
           "ready": "✅ Buyurtmani olishingiz mumkin", "cancelled": "❌ Bekor qilindi"}
+ADM = F.from_user.id.in_(ADMINS)
+PER = 8
 
 
 def fmt(n): return f"{int(n):,}".replace(",", " ") + " so'm"
 def esc(s): return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 def mention(u): return f'<a href="tg://user?id={u["tg_id"]}">{esc(u["name"])}</a>' + (f' (@{u["username"]})' if u["username"] else "")
+def q1(sql, *a): return db.execute(sql, a).fetchone()
+def run(sql, *a):
+    cur = db.execute(sql, a); db.commit(); return cur
+def gset(k):
+    r = q1("SELECT v FROM settings WHERE k=?", k); return r["v"] if r else ""
+def digits(s): return int(re.sub(r"\D", "", str(s or "")) or 0)
+def kbd(*rows): return InlineKeyboardMarkup(inline_keyboard=list(rows))
+def B(t, d): return IB(text=t, callback_data=d)
+def who(uid):
+    r = q1("SELECT * FROM tg_users WHERE tg_id=?", uid)
+    return mention(r) if r else f'<a href="tg://user?id={uid}">{uid}</a>'
 
 
 class Add(StatesGroup): name = State(); type = State(); color = State(); photo = State(); price = State()
 class PromoAdd(StatesGroup): code = State(); percent = State()
 class Reply(StatesGroup): text = State()
+class SetVal(StatesGroup): value = State()
+class Bc(StatesGroup): msg = State()
+class BalEdit(StatesGroup): amount = State()
+class UserMsg(StatesGroup): text = State()
+class ChanAdd(StatesGroup): chat = State()
 
 
 def admin_kb():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Tovar qo'shish", callback_data="add")],
-        [InlineKeyboardButton(text="📋 Tovarlar / o'chirish", callback_data="list")],
-        [InlineKeyboardButton(text="🎟 Promo kod yaratish", callback_data="promo_add")],
-        [InlineKeyboardButton(text="🎟 Promo kodlar", callback_data="promo_list")]])
+    return kbd([B("➕ Tovar qo'shish", "add")], [B("📋 Tovarlar / o'chirish", "list")],
+               [B("🎟 Promo kod yaratish", "promo_add")], [B("🎟 Promo kodlar", "promo_list")],
+               [B("💳 To'lov sozlamalari", "pset")], [B("👥 Foydalanuvchilar", "users:0")],
+               [B("📢 Rassilka", "bc")], [B("🔒 Majburiy obuna", "subs")])
 
+
+# ---------- Foydalanuvchini qayd etish, bloklash, majburiy obuna ----------
+async def touch(uid, name, username):
+    if q1("SELECT 1 FROM tg_users WHERE tg_id=?", uid):
+        run("UPDATE tg_users SET name=?, username=? WHERE tg_id=?", name, username, uid); return
+    run("INSERT INTO tg_users(tg_id,name,username,joined) VALUES(?,?,?,?)", uid, name, username, time.time())
+    if uid in ADMINS: return
+    for a in ADMINS:
+        try:
+            await bot.send_message(a, f"🆕 <b>Yangi foydalanuvchi</b>\n👤 {esc(name)}\n🔗 {('@' + username) if username else '—'}\n🆔 <code>{uid}</code>")
+        except Exception: pass
+
+
+async def unsubscribed(uid):
+    out = []
+    for c in db.execute("SELECT * FROM channels").fetchall():
+        try:
+            m = await bot.get_chat_member(int(c["chat"]), uid)
+            if m.status in ("left", "kicked") or (m.status == "restricted" and not m.is_member): out.append(dict(c))
+        except Exception: pass
+    return out
+
+
+async def send_gate(uid, miss):
+    rows = [[IB(text=f"📢 {c['title']}", url=c["link"])] for c in miss] + [[B("✅ Tekshirish", "chk_sub")]]
+    await bot.send_message(uid, "Kechirasiz, siz kanallarga obuna bo'lmagansiz ❌\nBotdan foydalanish uchun kanallarga obuna bo'ling va «Tekshirish» ni bosing.",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+class Gate(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        u = event.from_user
+        msg = event if isinstance(event, Message) else event.message
+        if not u or u.is_bot or not msg or msg.chat.type != "private": return await handler(event, data)
+        await touch(u.id, u.full_name, u.username)
+        if u.id in ADMINS: return await handler(event, data)
+        r = q1("SELECT blocked FROM tg_users WHERE tg_id=?", u.id)
+        if r and r["blocked"]:
+            if isinstance(event, CallbackQuery): await event.answer("🚫 Siz bloklangansiz", show_alert=True)
+            else: await event.answer("🚫 Siz bloklangansiz.")
+            return
+        if not (isinstance(event, CallbackQuery) and event.data == "chk_sub"):
+            miss = await unsubscribed(u.id)
+            if miss:
+                await send_gate(u.id, miss)
+                if isinstance(event, CallbackQuery): await event.answer()
+                return
+        return await handler(event, data)
+
+dp.message.outer_middleware(Gate())
+dp.callback_query.outer_middleware(Gate())
+
+
+async def open_shop(m):
+    await m.answer("Aksesuarlar do'koniga xush kelibsiz! 👇",
+                   reply_markup=kbd([IB(text="🛍 Do'konni ochish", web_app=WebAppInfo(url=WEBAPP_URL))]))
 
 @dp.message(CommandStart())
-async def start(m: Message):
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🛍 Do'konni ochish", web_app=WebAppInfo(url=WEBAPP_URL))]])
-    await m.answer("Aksesuarlar do'koniga xush kelibsiz! 👇", reply_markup=kb)
+async def start(m: Message): await open_shop(m)
+
+@dp.message(Command("cancel"))
+async def cancel(m: Message, state: FSMContext):
+    await state.clear(); await m.answer("Bekor qilindi.")
+
+@dp.message(Command("admin"), ADM)
+async def admin(m: Message): await m.answer("Admin panel:", reply_markup=admin_kb())
+
+@dp.callback_query(F.data == "adm", ADM)
+async def adm(c: CallbackQuery):
+    await c.message.edit_text("Admin panel:", reply_markup=admin_kb()); await c.answer()
+
+@dp.callback_query(F.data == "chk_sub")
+async def chk_sub(c: CallbackQuery):
+    if c.from_user.id not in ADMINS and await unsubscribed(c.from_user.id):
+        return await c.answer("Hali obuna bo'lmagansiz ❌", show_alert=True)
+    await c.answer("✅ Rahmat!"); await open_shop(c.message)
 
 
-@dp.message(Command("admin"))
-async def admin(m: Message):
-    if m.from_user.id in ADMINS: await m.answer("Admin panel:", reply_markup=admin_kb())
-
-
-# ---------- Admin: tovar qo'shish ----------
-@dp.callback_query(F.data == "add")
+# ---------- Admin: tovarlar ----------
+@dp.callback_query(F.data == "add", ADM)
 async def add_start(c: CallbackQuery, state: FSMContext):
-    if c.from_user.id not in ADMINS: return
     await state.set_state(Add.name); await c.message.answer("1️⃣ Tovar nomini yozing:"); await c.answer()
 
 @dp.message(Add.name)
@@ -80,7 +170,7 @@ async def p_name(m: Message, state: FSMContext):
 @dp.message(Add.type)
 async def p_type(m: Message, state: FSMContext):
     d = await state.get_data()
-    cur = db.execute("INSERT INTO products(name,type) VALUES(?,?)", (d["name"], m.text)); db.commit()
+    cur = run("INSERT INTO products(name,type) VALUES(?,?)", d["name"], m.text)
     await state.update_data(pid=cur.lastrowid); await state.set_state(Add.color)
     await m.answer("3️⃣ Variant rangini yozing:")
 
@@ -95,127 +185,349 @@ async def v_photo(m: Message, state: FSMContext):
 
 @dp.message(Add.price)
 async def v_price(m: Message, state: FSMContext):
-    digits = re.sub(r"\D", "", m.text or "")
-    if not digits: return await m.answer("Faqat raqam yozing, masalan: 85000")
+    n = digits(m.text)
+    if not n: return await m.answer("Faqat raqam yozing, masalan: 85000")
     d = await state.get_data()
-    db.execute("INSERT INTO variants(product_id,color,price,file_id) VALUES(?,?,?,?)", (d["pid"], d["color"], int(digits), d["file_id"])); db.commit()
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="➕ Yana variant", callback_data="more")],
-                                               [InlineKeyboardButton(text="✅ Tayyor", callback_data="done")]])
-    await m.answer("Variant saqlandi ✅", reply_markup=kb)
+    run("INSERT INTO variants(product_id,color,price,file_id) VALUES(?,?,?,?)", d["pid"], d["color"], n, d["file_id"])
+    await m.answer("Variant saqlandi ✅", reply_markup=kbd([B("➕ Yana variant", "more")], [B("✅ Tayyor", "done")]))
 
-@dp.callback_query(F.data == "more")
+@dp.callback_query(F.data == "more", ADM)
 async def more(c: CallbackQuery, state: FSMContext):
     await state.set_state(Add.color); await c.message.answer("Yangi variant rangini yozing:"); await c.answer()
 
-@dp.callback_query(F.data == "done")
+@dp.callback_query(F.data == "done", ADM)
 async def done(c: CallbackQuery, state: FSMContext):
     await state.clear(); await c.message.answer("Tovar mini ilovaga qo'shildi 🎉", reply_markup=admin_kb()); await c.answer()
 
-@dp.callback_query(F.data == "list")
+@dp.callback_query(F.data == "list", ADM)
 async def list_products(c: CallbackQuery):
-    if c.from_user.id not in ADMINS: return
     rows = db.execute("SELECT * FROM products").fetchall()
     if not rows: await c.message.answer("Hozircha tovar yo'q.")
     for r in rows:
-        n = db.execute("SELECT COUNT(*) FROM variants WHERE product_id=?", (r["id"],)).fetchone()[0]
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🗑 O'chirish", callback_data=f"del:{r['id']}")]])
-        await c.message.answer(f"{esc(r['name'])} ({esc(r['type'])}) — {n} variant", reply_markup=kb)
+        n = q1("SELECT COUNT(*) n FROM variants WHERE product_id=?", r["id"])["n"]
+        await c.message.answer(f"{esc(r['name'])} ({esc(r['type'])}) — {n} variant", reply_markup=kbd([B("🗑 O'chirish", f"del:{r['id']}")]))
     await c.answer()
 
-@dp.callback_query(F.data.startswith("del:"))
+@dp.callback_query(F.data.startswith("del:"), ADM)
 async def delete(c: CallbackQuery):
-    if c.from_user.id not in ADMINS: return
     pid = int(c.data.split(":")[1])
-    db.execute("DELETE FROM variants WHERE product_id=?", (pid,)); db.execute("DELETE FROM products WHERE id=?", (pid,)); db.commit()
+    run("DELETE FROM variants WHERE product_id=?", pid); run("DELETE FROM products WHERE id=?", pid)
     await c.message.edit_text("O'chirildi 🗑"); await c.answer()
 
 
 # ---------- Admin: promo kodlar ----------
-@dp.callback_query(F.data == "promo_add")
+@dp.callback_query(F.data == "promo_add", ADM)
 async def promo_add(c: CallbackQuery, state: FSMContext):
-    if c.from_user.id not in ADMINS: return
     await state.set_state(PromoAdd.code); await c.message.answer("Promo kod matnini yozing (masalan: YANGI10):"); await c.answer()
 
 @dp.message(PromoAdd.code)
 async def promo_code(m: Message, state: FSMContext):
     code = re.sub(r"\s", "", (m.text or "")).upper()
     if not code: return await m.answer("Kodni yozing.")
-    await state.update_data(code=code); await state.set_state(PromoAdd.percent)
-    await m.answer("Necha foiz chegirma? (1–90):")
+    await state.update_data(code=code); await state.set_state(PromoAdd.percent); await m.answer("Necha foiz chegirma? (1–90):")
 
 @dp.message(PromoAdd.percent)
 async def promo_percent(m: Message, state: FSMContext):
-    digits = re.sub(r"\D", "", m.text or "")
-    if not digits or not 1 <= int(digits) <= 90: return await m.answer("1 dan 90 gacha son yozing.")
-    d = await state.get_data()
-    db.execute("REPLACE INTO promos VALUES(?,?)", (d["code"], int(digits))); db.commit(); await state.clear()
-    await m.answer(f"Promo kod yaratildi: <b>{d['code']}</b> — {digits}% 🎟", reply_markup=admin_kb())
+    n = digits(m.text)
+    if not 1 <= n <= 90: return await m.answer("1 dan 90 gacha son yozing.")
+    d = await state.get_data(); run("REPLACE INTO promos VALUES(?,?)", d["code"], n); await state.clear()
+    await m.answer(f"Promo kod yaratildi: <b>{d['code']}</b> — {n}% 🎟", reply_markup=admin_kb())
 
-@dp.callback_query(F.data == "promo_list")
+@dp.callback_query(F.data == "promo_list", ADM)
 async def promo_list(c: CallbackQuery):
-    if c.from_user.id not in ADMINS: return
     rows = db.execute("SELECT * FROM promos").fetchall()
     if not rows: await c.message.answer("Promo kod yo'q.")
     for r in rows:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🗑 O'chirish", callback_data=f"pdel:{r['code']}")]])
-        await c.message.answer(f"<b>{esc(r['code'])}</b> — {r['percent']}%", reply_markup=kb)
+        await c.message.answer(f"<b>{esc(r['code'])}</b> — {r['percent']}%", reply_markup=kbd([B("🗑 O'chirish", f"pdel:{r['code']}")]))
     await c.answer()
 
-@dp.callback_query(F.data.startswith("pdel:"))
+@dp.callback_query(F.data.startswith("pdel:"), ADM)
 async def promo_del(c: CallbackQuery):
-    if c.from_user.id not in ADMINS: return
-    db.execute("DELETE FROM promos WHERE code=?", (c.data.split(":", 1)[1],)); db.commit()
-    await c.message.edit_text("O'chirildi 🗑"); await c.answer()
+    run("DELETE FROM promos WHERE code=?", c.data.split(":", 1)[1]); await c.message.edit_text("O'chirildi 🗑"); await c.answer()
 
 
-# ---------- Lokatsiya -> buyurtma adminga ----------
+# ---------- Admin: to'lov sozlamalari ----------
+PSET = {"card_number": "💳 Karta raqamini yozing (masalan: 8600 1234 5678 9012):",
+        "card_holder": "👤 Karta egasining ism-familiyasini yozing:",
+        "card_system": "🏦 To'lov tizimini yozing (masalan: Uzcard / Humo / Click):"}
+
+@dp.callback_query(F.data == "pset", ADM)
+async def pset(c: CallbackQuery):
+    t = (f"💳 <b>To'lov sozlamalari</b>\n\nKarta: <code>{esc(gset('card_number')) or '—'}</code>\n"
+         f"Ism familiya: {esc(gset('card_holder')) or '—'}\nTo'lov tizimi: {esc(gset('card_system')) or '—'}")
+    await c.message.answer(t, reply_markup=kbd([B("💳 Karta raqami", "pset:card_number")], [B("👤 Ism familiya", "pset:card_holder")],
+                                               [B("🏦 To'lov tizimi", "pset:card_system")]))
+    await c.answer()
+
+@dp.callback_query(F.data.startswith("pset:"), ADM)
+async def pset_key(c: CallbackQuery, state: FSMContext):
+    k = c.data.split(":")[1]; await state.set_state(SetVal.value); await state.update_data(k=k)
+    await c.message.answer(PSET[k]); await c.answer()
+
+@dp.message(SetVal.value)
+async def pset_val(m: Message, state: FSMContext):
+    d = await state.get_data(); await state.clear()
+    run("REPLACE INTO settings VALUES(?,?)", d["k"], (m.text or "").strip())
+    await m.answer("Saqlandi ✅", reply_markup=kbd([B("💳 To'lov sozlamalari", "pset")], [B("⬅️ Admin menyu", "adm")]))
+
+
+# ---------- To'lov: rekvizit, chek, tasdiqlash ----------
+def card_text(amount):
+    return (f"💳 Karta: <code>{esc(gset('card_number'))}</code> <i>(bosib nusxalang)</i>\n👤 {esc(gset('card_holder'))}\n🏦 {esc(gset('card_system'))}\n\n"
+            f"💰 Summa: <b>{fmt(amount)}</b>\n⚠️ Faqat <b>shu summani</b> yuboring — kam yoki ko'p emas. So'ng to'lov <b>chekini rasm</b> qilib shu chatga yuboring.")
+
+async def ask_payment(uid, amount, title, kind, ref):
+    if not gset("card_number"):
+        for a in ADMINS:
+            try: await bot.send_message(a, "⚠️ To'lov kartasi kiritilmagan! /admin → 💳 To'lov sozlamalari")
+            except Exception: pass
+        return False
+    if kind == "topup": run("UPDATE payments SET status='cancelled' WHERE tg_id=? AND kind='topup' AND status='awaiting'", uid)
+    run("INSERT INTO payments(tg_id,kind,ref,amount,status,created) VALUES(?,?,?,?,?,?)", uid, kind, ref, amount, "awaiting", time.time())
+    await bot.send_message(uid, f"{title}\n\n{card_text(amount)}")
+    return True
+
+def cancel_order(oid):
+    o = q1("SELECT * FROM orders WHERE id=?", oid)
+    if not o or o["status"] == "cancelled": return
+    if o["pay"] == "balance" and o["paid"]: run("UPDATE tg_users SET balance=balance+? WHERE tg_id=?", o["total"], o["tg_id"])
+    run("UPDATE orders SET status='cancelled', paid=0 WHERE id=?", oid)
+    run("UPDATE payments SET status='cancelled' WHERE kind='order' AND ref=? AND status IN ('awaiting','checking')", oid)
+
 def order_text(o, u):
     items = "\n".join(f"• {esc(i['name'])} ({esc(i['color'])}) × {i['qty']} = {fmt(i['price'] * i['qty'])}" for i in json.loads(o["items"]))
     promo = f"\n🎟 Promo: {esc(o['promo'])} (−{fmt(o['discount'])})" if o["promo"] else ""
-    return (f"🆕 <b>Buyurtma #{o['id']}</b>\n👤 {mention(u)}\n📞 {esc(u['phone'])}\n\n{items}{promo}\n\n💰 <b>Jami: {fmt(o['total'])}</b>")
+    pay = "💰 Balansdan to'langan" if o["pay"] == "balance" else "💳 Karta orqali (tasdiqlangan)"
+    return (f"🆕 <b>Buyurtma #{o['id']}</b>\n👤 {mention(u)}\n📞 {esc(u['phone'])}\n\n{items}{promo}\n\n{pay}\n💰 <b>Jami: {fmt(o['total'])}</b>")
 
 def status_kb(oid):
-    b = lambda t, s: InlineKeyboardButton(text=t, callback_data=f"st:{oid}:{s}")
-    return InlineKeyboardMarkup(inline_keyboard=[[b("📦 Yig'ilyapti", "collecting"), b("🚚 Yetkazilyapti", "delivering")],
-                                                 [b("✅ Olish mumkin", "ready"), b("❌ Bekor", "cancelled")]])
+    b = lambda t, s: B(t, f"st:{oid}:{s}")
+    return kbd([b("📦 Yig'ilyapti", "collecting"), b("🚚 Yetkazilyapti", "delivering")], [b("✅ Olish mumkin", "ready"), b("❌ Bekor", "cancelled")])
 
-@dp.message(F.location)
-async def got_location(m: Message):
-    o = db.execute("SELECT * FROM orders WHERE tg_id=? AND status='awaiting_location' ORDER BY id DESC", (m.from_user.id,)).fetchone()
-    if not o: return await m.answer("Hozircha lokatsiya kutayotgan buyurtma yo'q.", reply_markup=ReplyKeyboardRemove())
-    db.execute("UPDATE orders SET lat=?, lon=?, status='new' WHERE id=?", (m.location.latitude, m.location.longitude, o["id"])); db.commit()
-    o = db.execute("SELECT * FROM orders WHERE id=?", (o["id"],)).fetchone()
-    u = db.execute("SELECT * FROM users WHERE tg_id=?", (m.from_user.id,)).fetchone()
-    await m.answer(f"✅ Buyurtma #{o['id']} qabul qilindi! Holatini mini ilovadagi «Buyurtmalarim» bo'limida kuzating.", reply_markup=ReplyKeyboardRemove())
+async def notify_order(oid):
+    o = q1("SELECT * FROM orders WHERE id=?", oid); u = q1("SELECT * FROM users WHERE tg_id=?", o["tg_id"])
     for a in ADMINS:
         try:
-            await bot.send_message(a, order_text(o, u), reply_markup=status_kb(o["id"]))
-            await bot.send_location(a, o["lat"], o["lon"])
+            await bot.send_message(a, order_text(o, u), reply_markup=status_kb(oid))
+            if o["lat"] is not None: await bot.send_location(a, o["lat"], o["lon"])
         except Exception: pass
 
-@dp.callback_query(F.data.startswith("st:"))
+@dp.callback_query(F.data.startswith("pay:"), ADM)
+async def pay_cb(c: CallbackQuery):
+    _, act, pid = c.data.split(":"); p = q1("SELECT * FROM payments WHERE id=?", int(pid))
+    if not p or p["status"] != "checking": return await c.answer("Bu to'lov allaqachon ko'rib chiqilgan", show_alert=True)
+    uid = p["tg_id"]
+    if act == "ok":
+        run("UPDATE payments SET status='approved' WHERE id=?", p["id"])
+        if p["kind"] == "order":
+            run("UPDATE orders SET status='new', paid=1 WHERE id=?", p["ref"])
+            await bot.send_message(uid, f"✅ To'lov tasdiqlandi! Buyurtma #{p['ref']} qabul qilindi.")
+            await notify_order(p["ref"])
+        else:
+            run("UPDATE tg_users SET balance=balance+? WHERE tg_id=?", p["amount"], uid)
+            await bot.send_message(uid, f"✅ Balansingiz {fmt(p['amount'])} ga to'ldirildi.")
+        mark = "✅ Bajarildi"
+    elif act == "no":
+        run("UPDATE payments SET status='awaiting' WHERE id=?", p["id"])
+        await bot.send_message(uid, f"❌ <b>To'lov bajarilmadi</b> (summa kam yoki chek noto'g'ri).\n\n{card_text(p['amount'])}")
+        mark = "❌ Bajarilmadi"
+    else:
+        run("UPDATE payments SET status='cancelled' WHERE id=?", p["id"])
+        if p["kind"] == "order": cancel_order(p["ref"])
+        await bot.send_message(uid, "🗑 So'rovingiz bekor qilindi.")
+        mark = "🗑 Bekor qilindi"
+    try: await c.message.edit_caption(caption=c.message.html_text + f"\n\n<b>{mark}</b>", reply_markup=None)
+    except Exception: pass
+    await c.answer()
+
+@dp.callback_query(F.data.startswith("st:"), ADM)
 async def set_status(c: CallbackQuery):
-    if c.from_user.id not in ADMINS: return
     _, oid, st = c.data.split(":"); oid = int(oid)
-    db.execute("UPDATE orders SET status=? WHERE id=?", (st, oid)); db.commit()
-    o = db.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+    if st == "cancelled": cancel_order(oid)
+    else: run("UPDATE orders SET status=? WHERE id=?", st, oid)
+    o = q1("SELECT * FROM orders WHERE id=?", oid)
     try: await bot.send_message(o["tg_id"], f"Buyurtma #{oid}: <b>{STATUS[st]}</b>")
     except Exception: pass
-    await c.answer(f"#{oid}: {STATUS[st]}", show_alert=False)
+    await c.answer(f"#{oid}: {STATUS[st]}")
 
 
-# ---------- Yordam: admin javobi ----------
-@dp.callback_query(F.data.startswith("hr:"))
+# ---------- Admin: yordam javobi ----------
+@dp.callback_query(F.data.startswith("hr:"), ADM)
 async def help_reply(c: CallbackQuery, state: FSMContext):
-    if c.from_user.id not in ADMINS: return
     await state.set_state(Reply.text); await state.update_data(hid=int(c.data[3:]))
     await c.message.answer("Javobingizni yozing:"); await c.answer()
 
 @dp.message(Reply.text)
 async def help_send(m: Message, state: FSMContext):
-    h = db.execute("SELECT * FROM help WHERE id=?", (( await state.get_data())["hid"],)).fetchone(); await state.clear()
+    h = q1("SELECT * FROM help WHERE id=?", (await state.get_data())["hid"]); await state.clear()
     try: await bot.send_message(h["tg_id"], f"💬 <b>Admin javobi:</b>\n{esc(m.text)}"); await m.answer("Yuborildi ✅")
     except Exception: await m.answer("Yuborib bo'lmadi.")
+
+
+# ---------- Admin: foydalanuvchilar ----------
+USQL = """SELECT t.*, COALESCE(o.cnt,0) cnt, COALESCE(o.sm,0) sm FROM tg_users t
+LEFT JOIN (SELECT tg_id, COUNT(*) cnt, SUM(total) sm FROM orders WHERE status IN ('new','collecting','delivering','ready') GROUP BY tg_id) o ON o.tg_id=t.tg_id"""
+
+async def show(c, text, markup):
+    try: await c.message.edit_text(text, reply_markup=markup)
+    except Exception: await c.message.answer(text, reply_markup=markup)
+
+@dp.callback_query(F.data.startswith("users:"), ADM)
+async def users_list(c: CallbackQuery):
+    page = int(c.data.split(":")[1]); total = q1("SELECT COUNT(*) n FROM tg_users")["n"]
+    rows = db.execute(USQL + " ORDER BY cnt DESC, sm DESC, t.joined DESC LIMIT ? OFFSET ?", (PER, page * PER)).fetchall()
+    btn = [[B(f"{page * PER + i + 1}. {r['name'][:18]} · {r['cnt']} ta · {fmt(r['sm'])}{' 🚫' if r['blocked'] else ''}", f"u:{r['tg_id']}:{page}")]
+           for i, r in enumerate(rows)]
+    nav = ([B("⬅️", f"users:{page - 1}")] if page > 0 else []) + ([B("➡️", f"users:{page + 1}")] if (page + 1) * PER < total else [])
+    await show(c, f"👥 <b>Foydalanuvchilar: {total}</b>\n<i>Ko'p buyurtma bergan tepada</i>", kbd(*btn, nav, [B("⬅️ Admin menyu", "adm")]))
+    await c.answer()
+
+def user_card(uid, page):
+    t = q1(USQL + " WHERE t.tg_id=?", uid)
+    if not t: return "Topilmadi", kbd([B("⬅️ Ro'yxat", f"users:{page}")])
+    r = q1("SELECT phone FROM users WHERE tg_id=?", uid)
+    text = (f"👤 {mention(t)}\n🆔 <code>{uid}</code>\n📞 {esc(r['phone']) if r else '—'}\n"
+            f"📅 Qo'shilgan: {time.strftime('%d.%m.%Y', time.localtime(t['joined'] or 0))}\n"
+            f"🛒 Buyurtmalar: <b>{t['cnt']}</b> ta, jami {fmt(t['sm'])}\n💰 Balans: <b>{fmt(t['balance'])}</b>\n"
+            f"{'🚫 Bloklangan' if t['blocked'] else '✅ Faol'}")
+    return text, kbd([B("✅ Blokdan chiqarish" if t["blocked"] else "🚫 Bloklash", f"ub:{uid}:{page}")],
+                     [B("➕ Balans qo'shish", f"bp:{uid}:{page}"), B("➖ Balans ayirish", f"bm:{uid}:{page}")],
+                     [B("✉️ Xabar yuborish", f"um:{uid}")], [B("⬅️ Ro'yxat", f"users:{page}")])
+
+@dp.callback_query(F.data.startswith("u:"), ADM)
+async def user_open(c: CallbackQuery):
+    _, uid, page = c.data.split(":"); t, k = user_card(int(uid), int(page)); await show(c, t, k); await c.answer()
+
+@dp.callback_query(F.data.startswith("ub:"), ADM)
+async def user_block(c: CallbackQuery):
+    _, uid, page = c.data.split(":")
+    run("UPDATE tg_users SET blocked=1-blocked WHERE tg_id=?", int(uid))
+    t, k = user_card(int(uid), int(page)); await show(c, t, k); await c.answer("Bajarildi")
+
+@dp.callback_query(F.data.startswith(("bp:", "bm:")), ADM)
+async def bal_start(c: CallbackQuery, state: FSMContext):
+    k, uid, page = c.data.split(":")
+    await state.set_state(BalEdit.amount); await state.update_data(uid=int(uid), sign=1 if k == "bp" else -1, page=int(page))
+    await c.message.answer("Summani yozing (faqat raqam, so'mda):"); await c.answer()
+
+@dp.message(BalEdit.amount)
+async def bal_apply(m: Message, state: FSMContext):
+    n = digits(m.text)
+    if not n: return await m.answer("Faqat raqam yozing.")
+    d = await state.get_data(); await state.clear()
+    if d["sign"] > 0: run("UPDATE tg_users SET balance=balance+? WHERE tg_id=?", n, d["uid"])
+    else: run("UPDATE tg_users SET balance=MAX(0,balance-?) WHERE tg_id=?", n, d["uid"])
+    bal = q1("SELECT balance FROM tg_users WHERE tg_id=?", d["uid"])["balance"]
+    try: await bot.send_message(d["uid"], ("➕ Balansingiz to'ldirildi" if d["sign"] > 0 else "➖ Balansingizdan yechildi") + f": {fmt(n)}\nJoriy balans: <b>{fmt(bal)}</b>")
+    except Exception: pass
+    t, k = user_card(d["uid"], d["page"]); await m.answer(t, reply_markup=k)
+
+@dp.callback_query(F.data.startswith("um:"), ADM)
+async def user_msg_start(c: CallbackQuery, state: FSMContext):
+    await state.set_state(UserMsg.text); await state.update_data(uid=int(c.data[3:]))
+    await c.message.answer("Foydalanuvchiga yuboriladigan xabarni yozing:"); await c.answer()
+
+@dp.message(UserMsg.text)
+async def user_msg_send(m: Message, state: FSMContext):
+    d = await state.get_data(); await state.clear()
+    try: await bot.send_message(d["uid"], f"💬 <b>Admin:</b>\n{esc(m.text)}"); await m.answer("Yuborildi ✅")
+    except Exception: await m.answer("Yuborib bo'lmadi.")
+
+
+# ---------- Admin: rassilka ----------
+@dp.callback_query(F.data == "bc", ADM)
+async def bc_start(c: CallbackQuery, state: FSMContext):
+    await state.set_state(Bc.msg)
+    await c.message.answer("📢 Rassilka xabarini yuboring (matn, rasm, video — hammasi bo'ladi).\nBekor qilish: /cancel"); await c.answer()
+
+@dp.message(Bc.msg)
+async def bc_msg(m: Message, state: FSMContext):
+    await state.update_data(cid=m.chat.id, mid=m.message_id)
+    n = q1("SELECT COUNT(*) n FROM tg_users WHERE blocked=0")["n"]
+    await m.answer(f"Yuqoridagi xabar <b>{n}</b> ta foydalanuvchiga yuboriladi. Tasdiqlaysizmi?",
+                   reply_markup=kbd([B("✅ Yuborish", "bcgo"), B("❌ Bekor", "bcno")]))
+
+@dp.callback_query(F.data == "bcno", ADM)
+async def bc_no(c: CallbackQuery, state: FSMContext):
+    await state.clear(); await c.message.edit_text("Bekor qilindi."); await c.answer()
+
+@dp.callback_query(F.data == "bcgo", ADM)
+async def bc_go(c: CallbackQuery, state: FSMContext):
+    d = await state.get_data(); await state.clear()
+    if not d: return await c.answer("Xabar topilmadi", show_alert=True)
+    asyncio.create_task(do_bc(c.from_user.id, d["cid"], d["mid"]))
+    await c.message.edit_text("📤 Yuborish boshlandi..."); await c.answer()
+
+async def do_bc(admin_id, cid, mid):
+    ok = bad = 0
+    for r in db.execute("SELECT tg_id FROM tg_users WHERE blocked=0").fetchall():
+        try: await bot.copy_message(r["tg_id"], cid, mid); ok += 1
+        except Exception: bad += 1
+        await asyncio.sleep(0.05)
+    await bot.send_message(admin_id, f"📢 Rassilka tugadi.\n✅ Yetib bordi: {ok}\n❌ Yetmadi: {bad}")
+
+
+# ---------- Admin: majburiy obuna ----------
+@dp.callback_query(F.data == "subs", ADM)
+async def subs(c: CallbackQuery):
+    rows = db.execute("SELECT * FROM channels").fetchall()
+    t = "🔒 <b>Majburiy obuna</b>\n" + ("\n".join(f"• {esc(r['title'])} — {r['link']}" for r in rows) if rows else "Kanal qo'shilmagan (obuna talab qilinmaydi).")
+    await show(c, t, kbd(*[[B(f"🗑 {r['title'][:25]}", f"sdel:{r['chat']}")] for r in rows], [B("➕ Kanal qo'shish", "sadd")], [B("⬅️ Admin menyu", "adm")]))
+    await c.answer()
+
+@dp.callback_query(F.data == "sadd", ADM)
+async def sadd(c: CallbackQuery, state: FSMContext):
+    await state.set_state(ChanAdd.chat)
+    await c.message.answer("Kanal @username ini yuboring (masalan: @mening_kanalim).\n⚠️ Avval botni shu kanalga <b>admin</b> qilib qo'shing."); await c.answer()
+
+@dp.message(ChanAdd.chat)
+async def chan_add(m: Message, state: FSMContext):
+    ch = (m.text or "").strip().split("/")[-1].lstrip("@")
+    try:
+        chat = await bot.get_chat("@" + ch)
+        me = await bot.get_chat_member(chat.id, bot.id)
+        if me.status not in ("administrator", "creator") or not chat.username: raise ValueError
+    except Exception:
+        return await m.answer("❌ Kanal topilmadi, ochiq (@username li) emas yoki bot kanalda admin emas. To'g'rilab qayta yuboring yoki /cancel.")
+    run("REPLACE INTO channels VALUES(?,?,?)", str(chat.id), chat.title, f"https://t.me/{chat.username}"); await state.clear()
+    await m.answer(f"✅ Qo'shildi: {esc(chat.title)}", reply_markup=kbd([B("🔒 Majburiy obuna", "subs")]))
+
+@dp.callback_query(F.data.startswith("sdel:"), ADM)
+async def sdel(c: CallbackQuery):
+    run("DELETE FROM channels WHERE chat=?", c.data[5:]); await subs(c)
+
+
+# ---------- Mijoz: lokatsiya va chek (state'li handlerlardan KEYIN turishi shart) ----------
+@dp.message(F.location)
+async def got_location(m: Message):
+    o = q1("SELECT * FROM orders WHERE tg_id=? AND status='awaiting_location' ORDER BY id DESC", m.from_user.id)
+    if not o: return await m.answer("Hozircha lokatsiya kutayotgan buyurtma yo'q.", reply_markup=ReplyKeyboardRemove())
+    run("UPDATE orders SET lat=?, lon=? WHERE id=?", m.location.latitude, m.location.longitude, o["id"])
+    await m.answer("📍 Lokatsiya qabul qilindi.", reply_markup=ReplyKeyboardRemove())
+    if o["pay"] == "balance":
+        run("UPDATE orders SET status='new' WHERE id=?", o["id"])
+        await m.answer(f"✅ Buyurtma #{o['id']} qabul qilindi (balansdan to'landi).")
+        await notify_order(o["id"])
+    else:
+        run("UPDATE orders SET status='awaiting_payment' WHERE id=?", o["id"])
+        if not await ask_payment(m.from_user.id, o["total"], f"🛒 Buyurtma #{o['id']}", "order", o["id"]):
+            await m.answer(f"To'lov rekvizitlari hali kiritilmagan. Iltimos @{ORDER_USERNAME} ga murojaat qiling.")
+
+@dp.message(F.photo)
+async def got_check(m: Message):
+    if m.from_user.id in ADMINS: return
+    p = q1("SELECT * FROM payments WHERE tg_id=? AND status='awaiting' ORDER BY id DESC", m.from_user.id)
+    if not p: return await m.answer("Hozircha to'lov kutayotgan buyurtma yo'q.")
+    fid = m.photo[-1].file_id
+    run("UPDATE payments SET status='checking', file_id=? WHERE id=?", fid, p["id"])
+    what = f"Buyurtma #{p['ref']}" if p["kind"] == "order" else "Balansni to'ldirish"
+    cap = (f"💳 <b>To'lov cheki #{p['id']}</b>\n👤 {who(m.from_user.id)}\n📌 {what}\n💰 Kutilgan summa: <b>{fmt(p['amount'])}</b>\n\n"
+           f"<b>To'lovni tasdiqlaysizmi?</b>")
+    k = kbd([B("✅ Bajarildi", f"pay:ok:{p['id']}"), B("❌ Bajarilmadi", f"pay:no:{p['id']}")], [B("🗑 Bekor qilish", f"pay:cx:{p['id']}")])
+    for a in ADMINS:
+        try: await bot.send_photo(a, fid, caption=cap, reply_markup=k)
+        except Exception: pass
+    await m.answer("✅ Chek qabul qilindi. Admin tekshirmoqda, biroz kuting ⏳")
 
 
 # ---------- Mini ilova API ----------
@@ -231,6 +543,11 @@ def check_init(init):
 def err(msg, code=400): return web.json_response({"error": msg}, status=code)
 def ok(**kw): return web.json_response({"ok": True, **kw})
 
+async def deny(u):
+    r = q1("SELECT blocked FROM tg_users WHERE tg_id=?", u["id"])
+    if r and r["blocked"]: return err("Siz bloklangansiz", 403)
+    if u["id"] not in ADMINS and await unsubscribed(u["id"]): return err("Avval kanallarga obuna bo'ling", 403)
+
 async def api_products(request):
     out = []
     for p in db.execute("SELECT * FROM products ORDER BY id DESC"):
@@ -242,61 +559,80 @@ async def api_products(request):
 async def api_me(request):
     b = await request.json(); u = check_init(b.get("initData", ""))
     if not u: return err("auth", 401)
-    r = db.execute("SELECT * FROM users WHERE tg_id=?", (u["id"],)).fetchone()
-    return ok(user=dict(r) if r else None)
+    await touch(u["id"], (f"{u.get('first_name', '')} {u.get('last_name', '')}").strip() or "Foydalanuvchi", u.get("username"))
+    t = q1("SELECT * FROM tg_users WHERE tg_id=?", u["id"]); r = q1("SELECT * FROM users WHERE tg_id=?", u["id"])
+    miss = [] if u["id"] in ADMINS else await unsubscribed(u["id"])
+    return ok(user=dict(r) if r else None, balance=t["balance"], blocked=bool(t["blocked"]),
+              unsub=[{"title": c["title"], "link": c["link"]} for c in miss])
 
 async def api_reg_send(request):
     b = await request.json(); u = check_init(b.get("initData", ""))
     if not u: return err("auth", 401)
+    d = await deny(u)
+    if d: return d
     phone = re.sub(r"[^\d+]", "", b.get("phone", ""))
     if len(re.sub(r"\D", "", phone)) < 9: return err("Telefon raqam noto'g'ri")
-    row = db.execute("SELECT ts FROM codes WHERE tg_id=?", (u["id"],)).fetchone()
+    row = q1("SELECT ts FROM codes WHERE tg_id=?", u["id"])
     if row and time.time() - row["ts"] < 60: return err("Kod yaqinda yuborilgan. 1 daqiqa kuting.")
     code = f"{secrets.randbelow(100000):05d}"
     try: await bot.send_message(u["id"], f"🔐 Tasdiqlash kodi: <b>{code}</b>\nKodni hech kimga bermang.")
     except Exception: return err("Botda /start bosing va qayta urinib ko'ring.")
-    db.execute("REPLACE INTO codes VALUES(?,?,?,?,0)", (u["id"], phone, code, time.time())); db.commit()
+    run("REPLACE INTO codes VALUES(?,?,?,?,0)", u["id"], phone, code, time.time())
     return ok()
 
 async def api_reg_verify(request):
     b = await request.json(); u = check_init(b.get("initData", ""))
     if not u: return err("auth", 401)
-    r = db.execute("SELECT * FROM codes WHERE tg_id=?", (u["id"],)).fetchone()
-    name = (b.get("name") or "").strip()[:40]
+    r = q1("SELECT * FROM codes WHERE tg_id=?", u["id"]); name = (b.get("name") or "").strip()[:40]
     if not r or time.time() - r["ts"] > 600 or r["tries"] >= 5: return err("Kod eskirgan. Qaytadan kod oling.")
-    db.execute("UPDATE codes SET tries=tries+1 WHERE tg_id=?", (u["id"],)); db.commit()
+    run("UPDATE codes SET tries=tries+1 WHERE tg_id=?", u["id"])
     if not hmac.compare_digest(r["code"], str(b.get("code", ""))): return err("Kod noto'g'ri")
     if not name: return err("Ismingizni kiriting")
-    db.execute("REPLACE INTO users VALUES(?,?,?,?)", (u["id"], r["phone"], name, u.get("username")))
-    db.execute("DELETE FROM codes WHERE tg_id=?", (u["id"],)); db.commit()
-    return ok(user=dict(db.execute("SELECT * FROM users WHERE tg_id=?", (u["id"],)).fetchone()))
+    run("REPLACE INTO users VALUES(?,?,?,?)", u["id"], r["phone"], name, u.get("username"))
+    run("DELETE FROM codes WHERE tg_id=?", u["id"])
+    return ok(user=dict(q1("SELECT * FROM users WHERE tg_id=?", u["id"])))
 
 async def api_promo(request):
     b = await request.json()
-    r = db.execute("SELECT * FROM promos WHERE code=?", (re.sub(r"\s", "", b.get("code", "")).upper(),)).fetchone()
+    r = q1("SELECT * FROM promos WHERE code=?", re.sub(r"\s", "", b.get("code", "")).upper())
     return ok(code=r["code"], percent=r["percent"]) if r else err("Promo kod topilmadi", 404)
 
 async def api_order(request):
     b = await request.json(); u = check_init(b.get("initData", ""))
     if not u: return err("auth", 401)
-    usr = db.execute("SELECT * FROM users WHERE tg_id=?", (u["id"],)).fetchone()
-    if not usr: return err("Avval ro'yxatdan o'ting", 403)
+    d = await deny(u)
+    if d: return d
+    if not q1("SELECT 1 FROM users WHERE tg_id=?", u["id"]): return err("Avval ro'yxatdan o'ting", 403)
     items, sub = [], 0
     for it in b.get("items", []):
-        v = db.execute("SELECT v.*, p.name FROM variants v JOIN products p ON p.id=v.product_id WHERE v.id=?", (int(it["vid"]),)).fetchone()
+        v = q1("SELECT v.*, p.name FROM variants v JOIN products p ON p.id=v.product_id WHERE v.id=?", int(it["vid"]))
         if not v: continue
         q = max(1, min(int(it["qty"]), 99)); sub += v["price"] * q
         items.append({"name": v["name"], "color": v["color"], "price": v["price"], "qty": q})
     if not items: return err("Savat bo'sh")
-    pr = db.execute("SELECT * FROM promos WHERE code=?", (re.sub(r"\s", "", b.get("promo") or "").upper(),)).fetchone()
-    disc = sub * pr["percent"] // 100 if pr else 0
-    db.execute("UPDATE orders SET status='cancelled' WHERE tg_id=? AND status='awaiting_location'", (u["id"],))
-    cur = db.execute("INSERT INTO orders(tg_id,items,subtotal,discount,total,promo,status,created) VALUES(?,?,?,?,?,?,?,?)",
-                     (u["id"], json.dumps(items, ensure_ascii=False), sub, disc, sub - disc, pr["code"] if pr else None, "awaiting_location", time.time()))
-    db.commit()
+    pr = q1("SELECT * FROM promos WHERE code=?", re.sub(r"\s", "", b.get("promo") or "").upper())
+    disc = sub * pr["percent"] // 100 if pr else 0; total = sub - disc
+    for old in db.execute("SELECT id FROM orders WHERE tg_id=? AND status IN ('awaiting_location','awaiting_payment')", (u["id"],)).fetchall():
+        cancel_order(old["id"])
+    pay = "balance" if b.get("pay") == "balance" else "card"
+    if pay == "balance":
+        if db.execute("UPDATE tg_users SET balance=balance-? WHERE tg_id=? AND balance>=?", (total, u["id"], total)).rowcount == 0:
+            db.commit(); return err("Balansingiz yetarli emas")
+    cur = run("INSERT INTO orders(tg_id,items,subtotal,discount,total,promo,status,created,pay,paid) VALUES(?,?,?,?,?,?,?,?,?,?)",
+              u["id"], json.dumps(items, ensure_ascii=False), sub, disc, total, pr["code"] if pr else None, "awaiting_location", time.time(), pay, 1 if pay == "balance" else 0)
     kb = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="📍 Lokatsiyamni yuborish", request_location=True)]], resize_keyboard=True, one_time_keyboard=True)
-    await bot.send_message(u["id"], f"🛒 Buyurtma #{cur.lastrowid} — {fmt(sub - disc)}\nYetkazib berish uchun pastdagi tugma orqali <b>aniq lokatsiyangizni</b> yuboring 👇", reply_markup=kb)
+    await bot.send_message(u["id"], f"🛒 Buyurtma #{cur.lastrowid} — {fmt(total)}\nYetkazib berish uchun pastdagi tugma orqali <b>aniq lokatsiyangizni</b> yuboring 👇", reply_markup=kb)
     return ok(id=cur.lastrowid)
+
+async def api_topup(request):
+    b = await request.json(); u = check_init(b.get("initData", ""))
+    if not u: return err("auth", 401)
+    d = await deny(u)
+    if d: return d
+    amt = digits(b.get("amount"))
+    if amt < 1000: return err("Kamida 1 000 so'm kiriting")
+    if not await ask_payment(u["id"], amt, "💰 Balansni to'ldirish", "topup", 0): return err("To'lov rekvizitlari hali kiritilmagan. Admin bilan bog'laning.")
+    return ok()
 
 async def api_orders(request):
     b = await request.json(); u = check_init(b.get("initData", ""))
@@ -306,15 +642,15 @@ async def api_orders(request):
                        "items": json.loads(r["items"]), "created": r["created"]} for r in rows])
 
 async def api_help(request):
-    b = await request.json(); u = check_init(b.get("initData", ""))
-    text = (b.get("text") or "").strip()[:1000]
+    b = await request.json(); u = check_init(b.get("initData", "")); text = (b.get("text") or "").strip()[:1000]
     if not u or not text: return err("Xabar yozing")
-    cur = db.execute("INSERT INTO help(tg_id,text,created) VALUES(?,?,?)", (u["id"], text, time.time())); db.commit()
-    usr = db.execute("SELECT * FROM users WHERE tg_id=?", (u["id"],)).fetchone()
-    who = mention(usr) + f"\n📞 {esc(usr['phone'])}" if usr else f'<a href="tg://user?id={u["id"]}">{esc(u.get("first_name", "Foydalanuvchi"))}</a>' + (f' (@{u["username"]})' if u.get("username") else "")
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💬 Javob berish", callback_data=f"hr:{cur.lastrowid}")]])
+    d = await deny(u)
+    if d: return d
+    cur = run("INSERT INTO help(tg_id,text,created) VALUES(?,?,?)", u["id"], text, time.time())
+    usr = q1("SELECT * FROM users WHERE tg_id=?", u["id"])
+    who_ = (mention(usr) + f"\n📞 {esc(usr['phone'])}") if usr else who(u["id"])
     for a in ADMINS:
-        try: await bot.send_message(a, f"🆘 <b>Yordam so'rovi</b>\n👤 {who}\n\n{esc(text)}", reply_markup=kb)
+        try: await bot.send_message(a, f"🆘 <b>Yordam so'rovi</b>\n👤 {who_}\n\n{esc(text)}", reply_markup=kbd([B("💬 Javob berish", f"hr:{cur.lastrowid}")]))
         except Exception: pass
     return ok()
 
@@ -332,7 +668,7 @@ async def main():
     app.add_routes([web.get("/", index), web.get("/api/products", api_products), web.get("/img/{fid}", api_img),
                     web.post("/api/me", api_me), web.post("/api/reg/send", api_reg_send), web.post("/api/reg/verify", api_reg_verify),
                     web.post("/api/promo", api_promo), web.post("/api/order", api_order), web.post("/api/orders", api_orders),
-                    web.post("/api/help", api_help)])
+                    web.post("/api/topup", api_topup), web.post("/api/help", api_help)])
     runner = web.AppRunner(app); await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     await dp.start_polling(bot)
