@@ -8,17 +8,41 @@ from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton as IB,
-                           WebAppInfo, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove)
+                           WebAppInfo, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, FSInputFile)
 
 TOKEN = os.environ["BOT_TOKEN"]
 ADMINS = {int(x) for x in os.environ["ADMIN_IDS"].split(",")}
 WEBAPP_URL = os.environ["WEBAPP_URL"]
 ORDER_USERNAME = os.environ.get("ORDER_USERNAME", "uzmnv").lstrip("@")
 PORT = int(os.environ.get("PORT", 8080))
+ADMIN_LIST = [int(x) for x in os.environ["ADMIN_IDS"].split(",")]
+BACKUP_CHAT = ADMIN_LIST[0]                       # zaxira shu adminning bot bilan chatiga yuboriladi
+BACKUP_EVERY = int(os.environ.get("BACKUP_EVERY", 300))  # soniya
 
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
-db = sqlite3.connect("shop.db", check_same_thread=False)
+DB_PATH = os.environ.get("DB_PATH", "shop.db")
+os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+
+
+async def _restore():
+    """Baza fayli yo'q bo'lsa (Render qayta ishga tushgan), admin chatidagi pinlangan zaxiradan tiklaydi."""
+    tb = Bot(TOKEN)
+    try:
+        chat = await tb.get_chat(BACKUP_CHAT)
+        pm = chat.pinned_message
+        d = pm.document if pm else None
+        if d and (d.file_name or "").startswith("shop_backup"):
+            tmp = DB_PATH + ".restore"
+            await tb.download(d.file_id, destination=tmp)
+            with open(tmp, "rb") as f: ok_ = f.read(15) == b"SQLite format 3"
+            if ok_:
+                os.replace(tmp, DB_PATH); print("Baza zaxiradan tiklandi"); return pm.message_id
+    except Exception as e: print("Tiklash xatosi:", e)
+    finally: await tb.session.close()
+
+BACKUP_MSG = asyncio.run(_restore()) if not os.path.exists(DB_PATH) else None
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, name TEXT, type TEXT);
@@ -38,6 +62,7 @@ for _s in ("ALTER TABLE orders ADD COLUMN pay TEXT DEFAULT 'card'", "ALTER TABLE
     try: db.execute(_s)
     except sqlite3.OperationalError: pass
 db.commit()
+BK = {"m": os.path.getmtime(DB_PATH), "msg": BACKUP_MSG}
 os.makedirs("cache", exist_ok=True)
 
 STATUS = {"awaiting_location": "📍 Lokatsiya kutilmoqda", "awaiting_payment": "💳 To'lov kutilmoqda / tekshirilmoqda",
@@ -663,6 +688,29 @@ async def api_img(request):
 
 async def index(request): return web.FileResponse("webapp/index.html")
 
+async def do_backup():
+    try:
+        m = os.path.getmtime(DB_PATH)
+        if m <= BK["m"]: return
+        tmp = "backup_tmp.db"; dst = sqlite3.connect(tmp); db.backup(dst); dst.close()
+        msg = await bot.send_document(BACKUP_CHAT, FSInputFile(tmp, filename="shop_backup.db"),
+                                      caption="🗄 Baza zaxirasi. O'chirmang va pinni olib tashlamang.", disable_notification=True)
+        await bot.pin_chat_message(BACKUP_CHAT, msg.message_id, disable_notification=True)
+        old = BK["msg"]; BK["msg"], BK["m"] = msg.message_id, m
+        if old:
+            try: await bot.delete_message(BACKUP_CHAT, old)
+            except Exception: pass
+    except Exception as e: print("Zaxira xatosi:", e)
+
+async def backup_loop():
+    while True:
+        await asyncio.sleep(BACKUP_EVERY); await do_backup()
+
+@dp.message(Command("backup"), ADM)
+async def backup_cmd(m: Message):
+    BK["m"] = 0; await do_backup(); await m.answer("Zaxira yuborildi ✅")
+
+
 async def main():
     app = web.Application()
     app.add_routes([web.get("/", index), web.get("/api/products", api_products), web.get("/img/{fid}", api_img),
@@ -671,6 +719,9 @@ async def main():
                     web.post("/api/topup", api_topup), web.post("/api/help", api_help)])
     runner = web.AppRunner(app); await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    await dp.start_polling(bot)
+    task = asyncio.create_task(backup_loop())
+    try: await dp.start_polling(bot)
+    finally:
+        task.cancel(); await do_backup()
 
 asyncio.run(main())
