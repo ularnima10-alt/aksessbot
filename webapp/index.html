@@ -6,14 +6,14 @@
 <title>Aksesuarlar</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{--bg:#eef0fb;--tx:#14141f;--hint:#6f7089;--pri:#7000ff;--pt:#fff;--line:rgba(120,120,160,.28);--ok:#16a34a;
---glass:rgba(255,255,255,.52);--glass-b:rgba(255,255,255,.82);--sh:0 8px 28px rgba(60,50,140,.14),inset 0 1px 0 rgba(255,255,255,.75);
---sheet:rgba(238,240,251,.72);--navbg:rgba(255,255,255,.6);--pill:rgba(112,0,255,.14);--card:var(--glass);
---b1:rgba(112,0,255,.28);--b2:rgba(255,110,190,.26);--b3:rgba(0,190,255,.24)}
-[data-theme=dark]{--bg:#0a0a14;--tx:#f2f2f7;--hint:#9a9ab0;--pri:#9a5cff;--line:rgba(255,255,255,.18);--ok:#22c55e;
---glass:rgba(255,255,255,.07);--glass-b:rgba(255,255,255,.16);--sh:0 8px 28px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.14);
---sheet:rgba(10,10,20,.72);--navbg:rgba(30,30,44,.55);--pill:rgba(154,92,255,.3);
---b1:rgba(130,60,255,.38);--b2:rgba(255,60,150,.22);--b3:rgba(0,150,255,.26)}
+:root{--bg:#fff;--tx:#14141f;--hint:#7a7b90;--pri:#7000ff;--pt:#fff;--line:rgba(120,120,160,.25);--ok:#16a34a;
+--glass:rgba(255,255,255,.72);--glass-b:rgba(20,20,40,.09);--sh:0 6px 22px rgba(30,30,70,.09),inset 0 1px 0 rgba(255,255,255,.9);
+--sheet:rgba(255,255,255,.84);--navbg:rgba(255,255,255,.72);--pill:rgba(112,0,255,.12);--card:var(--glass);
+--b1:transparent;--b2:transparent;--b3:transparent}
+[data-theme=dark]{--bg:#0b0b0f;--tx:#f2f2f7;--hint:#9a9ab0;--pri:#9a5cff;--line:rgba(255,255,255,.18);--ok:#22c55e;
+--glass:rgba(255,255,255,.07);--glass-b:rgba(255,255,255,.14);--sh:0 8px 28px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.12);
+--sheet:rgba(11,11,15,.82);--navbg:rgba(30,30,40,.6);--pill:rgba(154,92,255,.3);
+--b1:transparent;--b2:transparent;--b3:transparent}
 *{box-sizing:border-box;margin:0;-webkit-tap-highlight-color:transparent}
 body{background:var(--bg);color:var(--tx);font-family:system-ui,-apple-system,sans-serif;padding:12px 12px 112px;min-height:100vh}
 body::before{content:"";position:fixed;inset:0;z-index:-1;background:radial-gradient(60% 40% at 10% 5%,var(--b1),transparent),radial-gradient(55% 40% at 95% 30%,var(--b2),transparent),radial-gradient(60% 45% at 25% 100%,var(--b3),transparent)}
@@ -77,7 +77,7 @@ const ls={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch(e){re
 let DATA={products:[],order_username:"uzmnv"},ME=null,BAL=0,PAY="card",GATE={},cart=ls.get("cart",{}),promo=null,view="home",filter="Hammasi",q="",VM={};
 const api=(p,b={})=>fetch("/api/"+p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:INIT,...b})}).then(r=>r.json()).catch(()=>({error:"Tarmoq xatosi"}));
 function toast(t){const e=$("toast");e.textContent=t;e.style.display="block";clearTimeout(toast.t);toast.t=setTimeout(()=>e.style.display="none",2200)}
-function setTheme(t){document.documentElement.dataset.theme=t;ls.set("theme",t);try{const c=t==="dark"?"#0a0a14":"#eef0fb";tg.setHeaderColor(c);tg.setBackgroundColor(c)}catch(e){}}
+function setTheme(t){document.documentElement.dataset.theme=t;ls.set("theme",t);try{const c=t==="dark"?"#0b0b0f":"#ffffff";tg.setHeaderColor(c);tg.setBackgroundColor(c)}catch(e){}}
 setTheme(ls.get("theme",tg.colorScheme==="dark"?"dark":"light"));
 const stars=n=>"★".repeat(Math.round(n))+"☆".repeat(5-Math.round(n)),RVC={},ORD={};
 const saveCart=()=>ls.set("cart",cart);
@@ -231,13 +231,17 @@ function openReview(oid,pid){
   $("rs").onclick=async()=>{$("rs").disabled=true;const r=await api("review",{order_id:oid,pid,rating,text:$("rt").value,photo});
     if(r.ok){s.style.display="none";toast("Rahmat! Sharhingiz qo'shildi ⭐");RVC={};load()}else{$("er").textContent=r.error||"Xato";$("rs").disabled=false}};
 }
-const SWIPE_REVERSED=false; /* true qilsangiz Instagram kabi: chapga surilsa o'ngdagi bo'limga o'tadi */
-let tx=0,ty=0,tok=false;
-document.addEventListener("touchstart",e=>{const t=e.touches[0];tx=t.clientX;ty=t.clientY;
+const SWIPE_NATURAL=true; /* true: sahifa barmoq bilan birga suriladi (Instagram kabi). false: teskari */
+let tx=0,ty=0,tok=false,drag=false;
+document.addEventListener("touchstart",e=>{const t=e.touches[0];tx=t.clientX;ty=t.clientY;drag=false;
   tok=!(e.target.closest(".chips,.thumbs,input,textarea,.sheet,nav")||$("sheet").style.display==="block"||!$("nav").firstChild)},{passive:true});
-document.addEventListener("touchend",e=>{if(!tok)return;const t=e.changedTouches[0],dx=t.clientX-tx,dy=t.clientY-ty;
+document.addEventListener("touchmove",e=>{if(!tok)return;const t=e.touches[0],dx=t.clientX-tx,dy=t.clientY-ty;
+  if(!drag){if(Math.abs(dx)>12&&Math.abs(dx)>Math.abs(dy)*1.6)drag=true;else return}
+  const ap=$("app");ap.style.transition="none";ap.style.transform=`translateX(${dx*.35}px)`},{passive:true});
+document.addEventListener("touchend",e=>{if(!tok)return;const t=e.changedTouches[0],dx=t.clientX-tx,dy=t.clientY-ty,ap=$("app");
+  if(drag){ap.style.transition="transform .2s";ap.style.transform="";setTimeout(()=>ap.style.transition="",220)}
   if(Math.abs(dx)<70||Math.abs(dx)<Math.abs(dy)*1.6)return;
-  let d=dx<0?-1:1;if(SWIPE_REVERSED)d=-d;
+  let d=dx<0?1:-1;if(!SWIPE_NATURAL)d=-d;
   const i=TABS.findIndex(x=>x[0]===view)+d;if(i>=0&&i<TABS.length)go(TABS[i][0])},{passive:true});
 load();
 </script>
