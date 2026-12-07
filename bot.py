@@ -1,4 +1,4 @@
-import os, re, io, json, hmac, hashlib, time, secrets, asyncio, sqlite3
+import os, re, io, base64, json, hmac, hashlib, time, secrets, asyncio, sqlite3
 from urllib.parse import parse_qsl
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
@@ -8,7 +8,7 @@ from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton as IB,
-                           WebAppInfo, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, FSInputFile)
+                           WebAppInfo, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, FSInputFile, BufferedInputFile)
 
 TOKEN = os.environ["BOT_TOKEN"]
 ADMINS = {int(x) for x in os.environ["ADMIN_IDS"].split(",")}
@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS tg_users(tg_id INTEGER PRIMARY KEY, name TEXT, userna
 CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, tg_id INTEGER, kind TEXT, ref INTEGER, amount INTEGER, status TEXT, file_id TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS channels(chat TEXT PRIMARY KEY, title TEXT, link TEXT);
+CREATE TABLE IF NOT EXISTS photos(id INTEGER PRIMARY KEY, variant_id INTEGER, file_id TEXT);
+CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, pid INTEGER, order_id INTEGER, tg_id INTEGER, name TEXT,
+  rating INTEGER, text TEXT, file_id TEXT, created REAL, UNIQUE(order_id, pid));
 """)
 for _s in ("ALTER TABLE orders ADD COLUMN pay TEXT DEFAULT 'card'", "ALTER TABLE orders ADD COLUMN paid INTEGER DEFAULT 0"):
     try: db.execute(_s)
@@ -67,7 +70,7 @@ os.makedirs("cache", exist_ok=True)
 
 STATUS = {"awaiting_location": "📍 Lokatsiya kutilmoqda", "awaiting_payment": "💳 To'lov kutilmoqda / tekshirilmoqda",
           "new": "🕐 Qabul qilindi", "collecting": "📦 Buyurtma yig'ilyapti", "delivering": "🚚 Yetkazib berilyapti",
-          "ready": "✅ Buyurtmani olishingiz mumkin", "cancelled": "❌ Bekor qilindi"}
+          "ready": "✅ Buyurtmani olishingiz mumkin", "done": "🎁 Topshirildi", "cancelled": "❌ Bekor qilindi"}
 ADM = F.from_user.id.in_(ADMINS)
 PER = 8
 
@@ -201,19 +204,32 @@ async def p_type(m: Message, state: FSMContext):
 
 @dp.message(Add.color)
 async def v_color(m: Message, state: FSMContext):
-    await state.update_data(color=m.text); await state.set_state(Add.photo); await m.answer("4️⃣ Variant rasmini yuboring:")
+    await state.update_data(color=m.text, photos=[], last_mg=None); await state.set_state(Add.photo)
+    await m.answer("4️⃣ Variant rasmlarini yuboring — xohlagancha ko'p (alohida yoki albom qilib). Tugagach «✅ Rasmlar tayyor» ni bosing.")
 
 @dp.message(Add.photo, F.photo)
 async def v_photo(m: Message, state: FSMContext):
-    await state.update_data(file_id=m.photo[-1].file_id); await state.set_state(Add.price)
-    await m.answer("5️⃣ Narxini yozing (faqat raqam, masalan: 85000):")
+    d = await state.get_data(); ph = d.get("photos", []); ph.append(m.photo[-1].file_id)
+    await state.update_data(photos=ph)
+    if m.media_group_id and m.media_group_id == d.get("last_mg"): return
+    await state.update_data(last_mg=m.media_group_id)
+    await m.answer("✅ Rasm qabul qilindi. Yana yuborishingiz yoki tugatishingiz mumkin.", reply_markup=kbd([B("✅ Rasmlar tayyor", "pdone")]))
+
+@dp.callback_query(F.data == "pdone", ADM)
+async def photos_done(c: CallbackQuery, state: FSMContext):
+    n = len((await state.get_data()).get("photos", []))
+    if not n: return await c.answer("Kamida 1 ta rasm yuboring", show_alert=True)
+    await state.set_state(Add.price)
+    await c.message.answer(f"🖼 {n} ta rasm saqlandi.\n5️⃣ Narxini yozing (faqat raqam, masalan: 85000):"); await c.answer()
 
 @dp.message(Add.price)
 async def v_price(m: Message, state: FSMContext):
     n = digits(m.text)
     if not n: return await m.answer("Faqat raqam yozing, masalan: 85000")
     d = await state.get_data()
-    run("INSERT INTO variants(product_id,color,price,file_id) VALUES(?,?,?,?)", d["pid"], d["color"], n, d["file_id"])
+    ph = d["photos"]
+    vid = run("INSERT INTO variants(product_id,color,price,file_id) VALUES(?,?,?,?)", d["pid"], d["color"], n, ph[0]).lastrowid
+    for f in ph: run("INSERT INTO photos(variant_id,file_id) VALUES(?,?)", vid, f)
     await m.answer("Variant saqlandi ✅", reply_markup=kbd([B("➕ Yana variant", "more")], [B("✅ Tayyor", "done")]))
 
 @dp.callback_query(F.data == "more", ADM)
@@ -236,7 +252,8 @@ async def list_products(c: CallbackQuery):
 @dp.callback_query(F.data.startswith("del:"), ADM)
 async def delete(c: CallbackQuery):
     pid = int(c.data.split(":")[1])
-    run("DELETE FROM variants WHERE product_id=?", pid); run("DELETE FROM products WHERE id=?", pid)
+    run("DELETE FROM photos WHERE variant_id IN (SELECT id FROM variants WHERE product_id=?)", pid)
+    run("DELETE FROM reviews WHERE pid=?", pid); run("DELETE FROM variants WHERE product_id=?", pid); run("DELETE FROM products WHERE id=?", pid)
     await c.message.edit_text("O'chirildi 🗑"); await c.answer()
 
 
@@ -327,7 +344,7 @@ def order_text(o, u):
 
 def status_kb(oid):
     b = lambda t, s: B(t, f"st:{oid}:{s}")
-    return kbd([b("📦 Yig'ilyapti", "collecting"), b("🚚 Yetkazilyapti", "delivering")], [b("✅ Olish mumkin", "ready"), b("❌ Bekor", "cancelled")])
+    return kbd([b("📦 Yig'ilyapti", "collecting"), b("🚚 Yetkazilyapti", "delivering")], [b("✅ Olish mumkin", "ready"), b("🎁 Topshirildi", "done")], [b("❌ Bekor", "cancelled")])
 
 async def notify_order(oid):
     o = q1("SELECT * FROM orders WHERE id=?", oid); u = q1("SELECT * FROM users WHERE tg_id=?", o["tg_id"])
@@ -371,9 +388,21 @@ async def set_status(c: CallbackQuery):
     if st == "cancelled": cancel_order(oid)
     else: run("UPDATE orders SET status=? WHERE id=?", st, oid)
     o = q1("SELECT * FROM orders WHERE id=?", oid)
-    try: await bot.send_message(o["tg_id"], f"Buyurtma #{oid}: <b>{STATUS[st]}</b>")
+    try:
+        if st == "done":
+            await bot.send_message(o["tg_id"], f"🎉 Buyurtma #{oid} topshirildi! Tovarni baholang — boshqa xaridorlarga yordam bo'ladi ⭐",
+                                   reply_markup=kbd([IB(text="⭐ Baholash", web_app=WebAppInfo(url=f"{WEBAPP_URL.rstrip('/')}/?r={oid}"))]))
+        else: await bot.send_message(o["tg_id"], f"Buyurtma #{oid}: <b>{STATUS[st]}</b>")
     except Exception: pass
     await c.answer(f"#{oid}: {STATUS[st]}")
+
+
+@dp.callback_query(F.data.startswith("rvdel:"), ADM)
+async def rv_del(c: CallbackQuery):
+    run("DELETE FROM reviews WHERE id=?", int(c.data[6:]))
+    try: await c.message.edit_reply_markup(reply_markup=None)
+    except Exception: pass
+    await c.answer("Sharh o'chirildi 🗑", show_alert=True)
 
 
 # ---------- Admin: yordam javobi ----------
@@ -574,12 +603,61 @@ async def deny(u):
     if u["id"] not in ADMINS and await unsubscribed(u["id"]): return err("Avval kanallarga obuna bo'ling", 403)
 
 async def api_products(request):
+    rt = {r["pid"]: (r["a"], r["n"]) for r in db.execute("SELECT pid, AVG(rating) a, COUNT(*) n FROM reviews GROUP BY pid")}
     out = []
     for p in db.execute("SELECT * FROM products ORDER BY id DESC"):
-        vs = [{"id": v["id"], "color": v["color"], "price": v["price"], "img": f"/img/{v['file_id']}"}
-              for v in db.execute("SELECT * FROM variants WHERE product_id=?", (p["id"],))]
-        if vs: out.append({"id": p["id"], "name": p["name"], "type": p["type"], "variants": vs})
+        vs = []
+        for v in db.execute("SELECT * FROM variants WHERE product_id=?", (p["id"],)):
+            ph = [x["file_id"] for x in db.execute("SELECT file_id FROM photos WHERE variant_id=? ORDER BY id", (v["id"],))] or [v["file_id"]]
+            vs.append({"id": v["id"], "color": v["color"], "price": v["price"], "img": f"/img/{ph[0]}", "imgs": [f"/img/{x}" for x in ph]})
+        if vs:
+            a, n = rt.get(p["id"], (0, 0))
+            out.append({"id": p["id"], "name": p["name"], "type": p["type"], "rating": round(a, 1) if n else 0, "rcount": n, "variants": vs})
     return web.json_response({"order_username": ORDER_USERNAME, "products": out})
+
+async def api_reviews(request):
+    rows = db.execute("SELECT * FROM reviews WHERE pid=? ORDER BY id DESC LIMIT 30", (int(request.match_info["pid"]),)).fetchall()
+    return web.json_response({"reviews": [{"name": r["name"], "rating": r["rating"], "text": r["text"] or "",
+        "img": f"/img/{r['file_id']}" if r["file_id"] else "", "date": time.strftime("%d.%m.%Y", time.localtime(r["created"]))} for r in rows]})
+
+async def api_review(request):
+    b = await request.json(); u = check_init(b.get("initData", ""))
+    if not u: return err("auth", 401)
+    d = await deny(u)
+    if d: return d
+    try: oid, pid, rating = int(b["order_id"]), int(b["pid"]), int(b["rating"])
+    except Exception: return err("Ma'lumot noto'g'ri")
+    o = q1("SELECT * FROM orders WHERE id=? AND tg_id=? AND status='done'", oid, u["id"])
+    prod = q1("SELECT * FROM products WHERE id=?", pid)
+    if not o or not prod or not 1 <= rating <= 5: return err("Baholash mumkin emas")
+    its = json.loads(o["items"])
+    if pid not in [i.get("pid") for i in its] and prod["name"] not in [i["name"] for i in its]: return err("Bu tovar buyurtmada yo'q")
+    if q1("SELECT 1 FROM reviews WHERE order_id=? AND pid=?", oid, pid): return err("Siz bu tovarni allaqachon baholagansiz")
+    text = (b.get("text") or "").strip()[:500]
+    usr = q1("SELECT name FROM users WHERE tg_id=?", u["id"])
+    name = ((usr["name"] if usr else u.get("first_name", "Mijoz")) or "Mijoz").split()[0]
+    raw = None
+    if b.get("photo"):
+        try: raw = base64.b64decode(b["photo"].split(",", 1)[-1])
+        except Exception: return err("Rasm noto'g'ri")
+        if len(raw) > 4_000_000: return err("Rasm juda katta")
+    rid = run("INSERT INTO reviews(pid,order_id,tg_id,name,rating,text,created) VALUES(?,?,?,?,?,?,?)", pid, oid, u["id"], name, rating, text, time.time()).lastrowid
+    cap = (f"⭐ <b>Yangi sharh #{rid}</b>\n👤 {who(u['id'])}\n🛍 {esc(prod['name'])}\n{'★' * rating}{'☆' * (5 - rating)} {rating}/5"
+           + (f"\n\n{esc(text)}" if text else ""))
+    k = kbd([B("🗑 O'chirish", f"rvdel:{rid}")]); fid = None
+    try:
+        if raw:
+            msg = await bot.send_photo(ADMIN_LIST[0], BufferedInputFile(raw, "review.jpg"), caption=cap, reply_markup=k)
+            fid = msg.photo[-1].file_id; run("UPDATE reviews SET file_id=? WHERE id=?", fid, rid)
+        else: await bot.send_message(ADMIN_LIST[0], cap, reply_markup=k)
+    except Exception:
+        run("DELETE FROM reviews WHERE id=?", rid); return err("Yuborib bo'lmadi, qayta urinib ko'ring")
+    for a in ADMIN_LIST[1:]:
+        try:
+            if fid: await bot.send_photo(a, fid, caption=cap, reply_markup=k)
+            else: await bot.send_message(a, cap, reply_markup=k)
+        except Exception: pass
+    return ok()
 
 async def api_me(request):
     b = await request.json(); u = check_init(b.get("initData", ""))
@@ -633,7 +711,7 @@ async def api_order(request):
         v = q1("SELECT v.*, p.name FROM variants v JOIN products p ON p.id=v.product_id WHERE v.id=?", int(it["vid"]))
         if not v: continue
         q = max(1, min(int(it["qty"]), 99)); sub += v["price"] * q
-        items.append({"name": v["name"], "color": v["color"], "price": v["price"], "qty": q})
+        items.append({"name": v["name"], "color": v["color"], "price": v["price"], "qty": q, "pid": v["product_id"]})
     if not items: return err("Savat bo'sh")
     pr = q1("SELECT * FROM promos WHERE code=?", re.sub(r"\s", "", b.get("promo") or "").upper())
     disc = sub * pr["percent"] // 100 if pr else 0; total = sub - disc
@@ -662,9 +740,18 @@ async def api_topup(request):
 async def api_orders(request):
     b = await request.json(); u = check_init(b.get("initData", ""))
     if not u: return err("auth", 401)
-    rows = db.execute("SELECT * FROM orders WHERE tg_id=? ORDER BY id DESC LIMIT 30", (u["id"],)).fetchall()
-    return ok(orders=[{"id": r["id"], "status": r["status"], "status_text": STATUS[r["status"]], "total": r["total"],
-                       "items": json.loads(r["items"]), "created": r["created"]} for r in rows])
+    out = []
+    for r in db.execute("SELECT * FROM orders WHERE tg_id=? ORDER BY id DESC LIMIT 30", (u["id"],)).fetchall():
+        done = {x["pid"] for x in db.execute("SELECT pid FROM reviews WHERE order_id=?", (r["id"],))}
+        items = json.loads(r["items"])
+        for it in items:
+            pid = it.get("pid")
+            if not pid:
+                pr = q1("SELECT id FROM products WHERE name=?", it["name"]); pid = pr["id"] if pr else None
+            vv = q1("SELECT file_id FROM variants WHERE product_id=? ORDER BY id", pid) if pid else None
+            it["pid"] = pid; it["reviewed"] = pid in done; it["img"] = f"/img/{vv['file_id']}" if vv else ""
+        out.append({"id": r["id"], "status": r["status"], "status_text": STATUS[r["status"]], "total": r["total"], "items": items, "created": r["created"]})
+    return ok(orders=out)
 
 async def api_help(request):
     b = await request.json(); u = check_init(b.get("initData", "")); text = (b.get("text") or "").strip()[:1000]
@@ -725,11 +812,12 @@ async def keep_alive():
 
 
 async def main():
-    app = web.Application()
+    app = web.Application(client_max_size=8 * 1024 * 1024)
     app.add_routes([web.get("/", index), web.get("/health", health), web.get("/api/products", api_products), web.get("/img/{fid}", api_img),
                     web.post("/api/me", api_me), web.post("/api/reg/send", api_reg_send), web.post("/api/reg/verify", api_reg_verify),
                     web.post("/api/promo", api_promo), web.post("/api/order", api_order), web.post("/api/orders", api_orders),
-                    web.post("/api/topup", api_topup), web.post("/api/help", api_help)])
+                    web.post("/api/topup", api_topup), web.post("/api/help", api_help), web.post("/api/review", api_review),
+                    web.get(r"/api/reviews/{pid:\d+}", api_reviews)])
     runner = web.AppRunner(app); await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     task = asyncio.create_task(backup_loop()); ka = asyncio.create_task(keep_alive())
