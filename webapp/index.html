@@ -79,7 +79,7 @@ const INIT=tg.initData,$=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fmt=n=>String(n).replace(/\B(?=(\d{3})+(?!\d))/g," ")+" so'm";
 const ls={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
-let DATA={products:[],order_username:"uzmnv"},ME=null,BAL=0,LIKES=new Set(),PAY="card",GATE={},cart=ls.get("cart",{}),promo=null,view="home",filter="Hammasi",q="",VM={};
+let DATA={products:[],order_username:"uzmnv"},ME=null,BAL=0,REF=null,LIKES=new Set(),PAY="card",GATE={},cart=ls.get("cart",{}),promo=null,view="home",filter="Hammasi",q="",VM={};
 const api=(p,b={})=>fetch("/api/"+p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:INIT,...b})}).then(r=>r.json()).catch(()=>({error:"Tarmoq xatosi"}));
 function toast(t){const e=$("toast");e.textContent=t;e.style.display="block";clearTimeout(toast.t);toast.t=setTimeout(()=>e.style.display="none",2200)}
 function setTheme(t){document.documentElement.dataset.theme=t;ls.set("theme",t);try{const c=t==="dark"?"#0b0b0f":"#ffffff";tg.setHeaderColor(c);tg.setBackgroundColor(c)}catch(e){}}
@@ -92,7 +92,7 @@ async function load(){
   try{DATA=await(await fetch("/api/products")).json()}catch(e){}
   VM={};DATA.products.forEach(p=>p.variants.forEach(v=>VM[v.id]={p,v}));
   Object.keys(cart).forEach(k=>{if(!VM[k])delete cart[k]});saveCart();
-  const r=await api("me");ME=r.user||null;BAL=r.balance||0;LIKES=new Set(r.likes||[]);GATE=r;if(new URLSearchParams(location.search).get("r"))view="orders";render();
+  const r=await api("me");ME=r.user||null;BAL=r.balance||0;LIKES=new Set(r.likes||[]);REF=r.ref||null;GATE=r;if(new URLSearchParams(location.search).get("r"))view="orders";render();
 }
 function go(v){
   const a=TABS.findIndex(t=>t[0]===view),b=TABS.findIndex(t=>t[0]===v);view=v;render();window.scrollTo(0,0);
@@ -177,7 +177,7 @@ function vCart(){
   if(!ids.length){$("app").innerHTML=`<h2>Savat</h2><p class="hint" style="text-align:center;margin-top:50px">Savat bo'sh 🛒</p>`;return}
   const t=totals();
   $("app").innerHTML=`<h2>Savat</h2>${ids.map(id=>{const{p,v}=VM[id];return`<div class="row"><img src="${v.img}"><div class="m"><b>${esc(p.name)}</b><div class="hint">${esc(v.color)}</div><div class="price">${fmt(v.price*cart[id])}</div></div><div class="step"><button onclick="chg(${id},-1)">−</button>${cart[id]}<button onclick="chg(${id},1)">+</button></div></div>`}).join("")}
-  <div class="box"><div style="display:flex;gap:8px"><input id="pc" placeholder="🎟 Promo kod" value="${promo?esc(promo.code):""}"><button class="btn sec" style="width:auto;margin:0;padding:0 16px" onclick="applyPromo()">OK</button></div>
+  <div class="box"><div style="display:flex;gap:8px"><input id="pc" placeholder="🎟 Promo kod" value="${promo?esc(promo.code):""}"><button class="btn sec" style="width:auto;margin:0;padding:0 16px" onclick="applyPromo()">OK</button></div>${REF&&REF.codes&&REF.codes.length?`<div class="chips" style="margin-top:10px">${REF.codes.map(c=>`<div class="chip" onclick="usePromo('${c.code}')">🎟 ${esc(c.code)} −${c.percent}%</div>`).join("")}</div>`:""}
   <div class="sum" style="margin-top:12px"><span class="hint">Tovarlar</span><span>${fmt(t.sub)}</span></div>
   ${promo?`<div class="sum"><span class="hint">Chegirma (${promo.percent}%)</span><span style="color:var(--ok)">−${fmt(t.d)}</span></div>`:""}
   <div class="sum"><b>Jami</b><b>${fmt(t.total)}</b></div></div>
@@ -234,10 +234,28 @@ function vMe(){
   const dark=document.documentElement.dataset.theme==="dark";
   $("app").innerHTML=`<h2>Profil</h2>
   <div class="box"><div class="sum"><span>💰 Balans</span><b>${fmt(BAL)}</b></div><button class="btn" onclick="topup()">Balansni to'ldirish</button></div>
+  <div class="box">${refHTML()}</div>
   <div class="box">${ME?`<b>${esc(ME.name)}</b><div class="hint">${esc(ME.phone)}</div>`:`<p class="hint">Akkaunt yo'q</p><button class="btn" onclick="regFlow(()=>go('me'))">Ro'yxatdan o'tish</button>`}</div>
   <div class="box"><div class="sum"><span>${dark?"🌙 Tungi rejim":"☀️ Kunduzgi rejim"}</span><button class="chip on" onclick="setTheme('${dark?"light":"dark"}');render()">Almashtirish</button></div></div>
   <div class="box"><b>🆘 Yordam</b><p class="hint" style="margin:6px 0 10px">Savolingizni yozing, xabar adminga (@${esc(DATA.order_username)}) yetadi.</p><textarea id="ht" rows="4" placeholder="Xabaringiz…"></textarea><button class="btn" id="hs">Yuborish</button><button class="btn sec" onclick="tg.openTelegramLink('https://t.me/${esc(DATA.order_username)}')">@${esc(DATA.order_username)} ga yozish</button></div>`;
   $("hs").onclick=async()=>{const r=await api("help",{text:$("ht").value});if(r.ok){$("ht").value="";toast("Yuborildi ✅")}else toast(r.error||"Xato")};
+}
+function copyTxt(t){
+  const fb=()=>{const i=document.createElement("textarea");i.value=t;document.body.appendChild(i);i.select();try{document.execCommand("copy");toast("Nusxalandi ✅")}catch(e){toast("Nusxalab bo'lmadi")}i.remove()};
+  try{navigator.clipboard.writeText(t).then(()=>toast("Nusxalandi ✅")).catch(fb)}catch(e){fb()}
+}
+function shareRef(){tg.openTelegramLink("https://t.me/share/url?url="+encodeURIComponent(REF.link)+"&text="+encodeURIComponent("Aksesuarlar do'koni 🛍 Shu havola orqali kiring!"))}
+function usePromo(c){$("pc").value=c;applyPromo()}
+function refHTML(){
+  if(!REF)return"";
+  const dots=Array.from({length:Math.min(REF.need,20)},(_,i)=>`<span class="${i<REF.count?"f":""}"></span>`).join("");
+  return `<b>🤝 Do'stlarni taklif qilish</b><p class="hint" style="margin:6px 0 10px">Do'stingiz havolangiz orqali kirib, <b>birinchi buyurtmasini olsa</b> hisoblanadi. ${REF.need} ta do'st uchun <b>${REF.percent}%</b> shaxsiy promo kod beriladi (${REF.days} kun amal qiladi, bir marta ishlaydi).</p>
+  <div class="sum"><span>Hisoblangan do'stlar</span><b>${REF.count}/${REF.need}</b></div><div class="dots">${dots}</div>
+  <div class="hint">Taklif qilinganlar: ${REF.invited} ta</div>
+  <input readonly value="${esc(REF.link)}" onclick="this.select()" style="margin-top:10px">
+  <button class="btn" onclick="copyTxt('${REF.link}')">📋 Havolani nusxalash</button>
+  <button class="btn sec" onclick="shareRef()">📤 Do'stlarga yuborish</button>
+  ${REF.codes.length?`<div style="margin-top:14px"><b>🎟 Promo kodlaringiz</b>${REF.codes.map(c=>`<div class="sum" onclick="copyTxt('${c.code}')"><b>${esc(c.code)}</b><span class="hint">−${c.percent}% · ${c.until} gacha</span></div>`).join("")}<div class="hint">Savatda kiriting. Bosib nusxalang.</div></div>`:""}`;
 }
 function topup(){
   const s=$("sheet");s.style.display="block";
