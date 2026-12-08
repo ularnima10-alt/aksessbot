@@ -1,5 +1,5 @@
 import os, re, io, base64, json, hmac, hashlib, time, secrets, asyncio, sqlite3
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.client.default import DefaultBotProperties
@@ -57,12 +57,14 @@ CREATE TABLE IF NOT EXISTS tg_users(tg_id INTEGER PRIMARY KEY, name TEXT, userna
 CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, tg_id INTEGER, kind TEXT, ref INTEGER, amount INTEGER, status TEXT, file_id TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS channels(chat TEXT PRIMARY KEY, title TEXT, link TEXT);
+CREATE TABLE IF NOT EXISTS referrals(invitee INTEGER PRIMARY KEY, inviter INTEGER, created REAL, counted INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS likes(tg_id INTEGER, pid INTEGER, created REAL, PRIMARY KEY(tg_id, pid));
 CREATE TABLE IF NOT EXISTS photos(id INTEGER PRIMARY KEY, variant_id INTEGER, file_id TEXT);
 CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, pid INTEGER, order_id INTEGER, tg_id INTEGER, name TEXT,
   rating INTEGER, text TEXT, file_id TEXT, created REAL, UNIQUE(order_id, pid));
 """)
-for _s in ("ALTER TABLE orders ADD COLUMN pay TEXT DEFAULT 'card'", "ALTER TABLE orders ADD COLUMN paid INTEGER DEFAULT 0"):
+for _s in ("ALTER TABLE orders ADD COLUMN pay TEXT DEFAULT 'card'", "ALTER TABLE orders ADD COLUMN paid INTEGER DEFAULT 0",
+           "ALTER TABLE promos ADD COLUMN owner INTEGER", "ALTER TABLE promos ADD COLUMN uses_left INTEGER", "ALTER TABLE promos ADD COLUMN expires REAL"):
     try: db.execute(_s)
     except sqlite3.OperationalError: pass
 db.commit()
@@ -106,19 +108,76 @@ def admin_kb():
     return kbd([B("➕ Tovar qo'shish", "add")], [B("📋 Tovarlar / o'chirish", "list")],
                [B("🎟 Promo kod yaratish", "promo_add")], [B("🎟 Promo kodlar", "promo_list")],
                [B("💳 To'lov sozlamalari", "pset")], [B("👥 Foydalanuvchilar", "users:0")],
-               [B("📢 Rassilka", "bc")], [B("🔒 Majburiy obuna", "subs")])
+               [B("📢 Rassilka", "bc")], [B("🔒 Majburiy obuna", "subs")], [B("🤝 Referal sozlamalari", "refset")])
 
 
 # ---------- Foydalanuvchini qayd etish, bloklash, majburiy obuna ----------
 async def touch(uid, name, username):
     if q1("SELECT 1 FROM tg_users WHERE tg_id=?", uid):
-        run("UPDATE tg_users SET name=?, username=? WHERE tg_id=?", name, username, uid); return
+        run("UPDATE tg_users SET name=?, username=? WHERE tg_id=?", name, username, uid); return False
     run("INSERT INTO tg_users(tg_id,name,username,joined) VALUES(?,?,?,?)", uid, name, username, time.time())
-    if uid in ADMINS: return
+    if uid in ADMINS: return True
     for a in ADMINS:
         try:
             await bot.send_message(a, f"🆕 <b>Yangi foydalanuvchi</b>\n👤 {esc(name)}\n🔗 {('@' + username) if username else '—'}\n🆔 <code>{uid}</code>")
         except Exception: pass
+    return True
+
+
+def rint(k, d):
+    try: return int(gset(k))
+    except Exception: return d
+
+BOTU = {}
+async def botname():
+    if "u" not in BOTU: BOTU["u"] = (await bot.me()).username
+    return BOTU["u"]
+
+async def reg_ref(u, text):
+    arg = text.split(maxsplit=1)[1] if " " in text else ""
+    if not (arg.startswith("ref_") and arg[4:].isdigit()): return
+    inv = int(arg[4:])
+    if inv == u.id or not q1("SELECT 1 FROM tg_users WHERE tg_id=?", inv) or q1("SELECT 1 FROM referrals WHERE invitee=?", u.id): return
+    run("INSERT INTO referrals(invitee,inviter,created) VALUES(?,?,?)", u.id, inv, time.time())
+    try: await bot.send_message(inv, f"👋 {esc(u.full_name)} sizning havolangiz orqali botga qo'shildi. U birinchi buyurtmasini olgach, sizga hisoblanadi.")
+    except Exception: pass
+
+def ref_stats(uid):
+    N = rint("ref_count", 5); rep_ = gset("ref_repeat") != "0"
+    tot = q1("SELECT COUNT(*) n FROM referrals WHERE inviter=? AND counted=1", uid)["n"]
+    inv = q1("SELECT COUNT(*) n FROM referrals WHERE inviter=?", uid)["n"]
+    codes = [{"code": c["code"], "percent": c["percent"], "until": time.strftime("%d.%m.%Y", time.localtime(c["expires"])) if c["expires"] else "—"}
+             for c in db.execute("SELECT * FROM promos WHERE owner=? AND uses_left>0 AND (expires IS NULL OR expires>?)", (uid, time.time()))]
+    return {"need": N, "count": (tot % N) if rep_ else min(tot, N), "percent": rint("ref_percent", 10), "days": rint("ref_days", 30),
+            "invited": inv, "total": tot, "codes": codes}
+
+async def ref_progress(uid):
+    r = q1("SELECT * FROM referrals WHERE invitee=? AND counted=0", uid)
+    if not r: return
+    run("UPDATE referrals SET counted=1 WHERE invitee=?", uid)
+    inv = r["inviter"]; N = rint("ref_count", 5); pct = rint("ref_percent", 10); days = rint("ref_days", 30)
+    tot = q1("SELECT COUNT(*) n FROM referrals WHERE inviter=? AND counted=1", inv)["n"]
+    rep_ = gset("ref_repeat") != "0"
+    reward = (tot % N == 0) if rep_ else (tot == N)
+    shown = N if reward else ((tot % N) if rep_ else min(tot, N))
+    text = f"🎉 Do'stingiz birinchi buyurtmasini oldi! Hisoblangan: <b>{shown}/{N}</b>"
+    if reward:
+        code = "REF" + secrets.token_hex(3).upper(); exp = time.time() + days * 86400
+        run("INSERT INTO promos(code,percent,owner,uses_left,expires) VALUES(?,?,?,?,?)", code, pct, inv, 1, exp)
+        text += (f"\n\n🎁 Sovg'a: <b>{pct}%</b> li shaxsiy promo kod\n<code>{code}</code>\n"
+                 f"Muddati: {time.strftime('%d.%m.%Y', time.localtime(exp))} gacha. Savatda kiriting, bir marta ishlaydi.")
+        for a in ADMINS:
+            try: await bot.send_message(a, f"🎁 {who(inv)} {N} ta do'st taklif qildi va {pct}% promo kod oldi: <code>{code}</code>")
+            except Exception: pass
+    try: await bot.send_message(inv, text)
+    except Exception: pass
+
+def promo_check(r, uid):
+    if not r: return "Promo kod topilmadi"
+    if r["owner"] and r["owner"] != uid: return "Bu promo kod sizga tegishli emas"
+    if r["expires"] and r["expires"] < time.time(): return "Promo kod muddati tugagan"
+    if r["uses_left"] is not None and r["uses_left"] <= 0: return "Promo kod allaqachon ishlatilgan"
+    return None
 
 
 async def unsubscribed(uid):
@@ -142,7 +201,8 @@ class Gate(BaseMiddleware):
         u = event.from_user
         msg = event if isinstance(event, Message) else event.message
         if not u or u.is_bot or not msg or msg.chat.type != "private": return await handler(event, data)
-        await touch(u.id, u.full_name, u.username)
+        isnew = await touch(u.id, u.full_name, u.username)
+        if isnew and isinstance(event, Message) and (event.text or "").startswith("/start "): await reg_ref(u, event.text)
         if u.id in ADMINS: return await handler(event, data)
         r = q1("SELECT blocked FROM tg_users WHERE tg_id=?", u.id)
         if r and r["blocked"]:
@@ -163,7 +223,18 @@ dp.callback_query.outer_middleware(Gate())
 
 async def open_shop(m):
     await m.answer("Aksesuarlar do'koniga xush kelibsiz! 👇",
-                   reply_markup=kbd([IB(text="🛍 Do'konni ochish", web_app=WebAppInfo(url=WEBAPP_URL))]))
+                   reply_markup=kbd([IB(text="🛍 Do'konni ochish", web_app=WebAppInfo(url=WEBAPP_URL)), B("🤝 Referal", "ref")]))
+
+@dp.callback_query(F.data == "ref")
+async def ref_info(c: CallbackQuery):
+    uid = c.from_user.id; st = ref_stats(uid); link = f"https://t.me/{await botname()}?start=ref_{uid}"
+    text = (f"🤝 <b>Do'stlarni taklif qiling — {st['percent']}% promo kod yuting!</b>\n\n"
+            f"Do'stingiz sizning havolangiz orqali botga kirib, <b>birinchi buyurtmasini olsa</b> sizga hisoblanadi. "
+            f"{st['need']} ta do'st uchun {st['percent']}% li shaxsiy promo kod beriladi ({st['days']} kun amal qiladi, bir marta ishlaydi).\n\n"
+            f"👥 Hisoblangan: <b>{st['count']}/{st['need']}</b> · Taklif qilinganlar: {st['invited']} ta\n\n🔗 Sizning havolangiz:\n<code>{link}</code>")
+    if st["codes"]: text += "\n\n🎟 Promo kodlaringiz:\n" + "\n".join(f"<code>{x['code']}</code> — −{x['percent']}% ({x['until']} gacha)" for x in st["codes"])
+    share = "https://t.me/share/url?url=" + quote(link) + "&text=" + quote("Aksesuarlar do'koni 🛍 Shu havola orqali kiring!")
+    await c.message.answer(text, reply_markup=kbd([IB(text="📤 Do'stlarga yuborish", url=share)])); await c.answer()
 
 @dp.message(CommandStart())
 async def start(m: Message): await open_shop(m)
@@ -273,12 +344,12 @@ async def promo_code(m: Message, state: FSMContext):
 async def promo_percent(m: Message, state: FSMContext):
     n = digits(m.text)
     if not 1 <= n <= 90: return await m.answer("1 dan 90 gacha son yozing.")
-    d = await state.get_data(); run("REPLACE INTO promos VALUES(?,?)", d["code"], n); await state.clear()
+    d = await state.get_data(); run("REPLACE INTO promos(code,percent) VALUES(?,?)", d["code"], n); await state.clear()
     await m.answer(f"Promo kod yaratildi: <b>{d['code']}</b> — {n}% 🎟", reply_markup=admin_kb())
 
 @dp.callback_query(F.data == "promo_list", ADM)
 async def promo_list(c: CallbackQuery):
-    rows = db.execute("SELECT * FROM promos").fetchall()
+    rows = db.execute("SELECT * FROM promos WHERE owner IS NULL").fetchall()
     if not rows: await c.message.answer("Promo kod yo'q.")
     for r in rows:
         await c.message.answer(f"<b>{esc(r['code'])}</b> — {r['percent']}%", reply_markup=kbd([B("🗑 O'chirish", f"pdel:{r['code']}")]))
@@ -290,7 +361,10 @@ async def promo_del(c: CallbackQuery):
 
 
 # ---------- Admin: to'lov sozlamalari ----------
-PSET = {"card_number": "💳 Karta raqamini yozing (masalan: 8600 1234 5678 9012):",
+PSET = {"ref_count": "👥 Necha do'st taklif qilsa promo kod berilsin? (raqam, masalan 5):",
+        "ref_percent": "🎟 Necha foiz chegirma? (1–90):",
+        "ref_days": "⏳ Promo kod necha kun amal qilsin? (raqam, masalan 30):",
+        "card_number": "💳 Karta raqamini yozing (masalan: 8600 1234 5678 9012):",
         "card_holder": "👤 Karta egasining ism-familiyasini yozing:",
         "card_system": "🏦 To'lov tizimini yozing (masalan: Uzcard / Humo / Click):"}
 
@@ -309,9 +383,28 @@ async def pset_key(c: CallbackQuery, state: FSMContext):
 
 @dp.message(SetVal.value)
 async def pset_val(m: Message, state: FSMContext):
-    d = await state.get_data(); await state.clear()
-    run("REPLACE INTO settings VALUES(?,?)", d["k"], (m.text or "").strip())
-    await m.answer("Saqlandi ✅", reply_markup=kbd([B("💳 To'lov sozlamalari", "pset")], [B("⬅️ Admin menyu", "adm")]))
+    d = await state.get_data(); val = (m.text or "").strip(); isref = d["k"].startswith("ref_")
+    if isref:
+        n = digits(val)
+        if not n: return await m.answer("Faqat raqam yozing.")
+        val = str(min(n, 90) if d["k"] == "ref_percent" else n)
+    await state.clear()
+    run("REPLACE INTO settings VALUES(?,?)", d["k"], val)
+    back = B("🤝 Referal sozlamalari", "refset") if isref else B("💳 To'lov sozlamalari", "pset")
+    await m.answer("Saqlandi ✅", reply_markup=kbd([back], [B("⬅️ Admin menyu", "adm")]))
+
+@dp.callback_query(F.data == "refset", ADM)
+async def refset(c: CallbackQuery):
+    rt = "Ha" if gset("ref_repeat") != "0" else "Yo'q"
+    t = (f"🤝 <b>Referal sozlamalari</b>\n\nDo'stlar soni: <b>{rint('ref_count', 5)}</b>\nChegirma: <b>{rint('ref_percent', 10)}%</b>\n"
+         f"Promo muddati: <b>{rint('ref_days', 30)} kun</b>\nTakroriy (har {rint('ref_count', 5)} ta do'st uchun yangi kod): <b>{rt}</b>")
+    await c.message.answer(t, reply_markup=kbd([B("👥 Do'stlar soni", "pset:ref_count")], [B("🎟 Chegirma foizi", "pset:ref_percent")],
+                           [B("⏳ Promo muddati", "pset:ref_days")], [B("🔁 Takroriyni almashtirish", "reftog")], [B("⬅️ Admin menyu", "adm")]))
+    await c.answer()
+
+@dp.callback_query(F.data == "reftog", ADM)
+async def reftog(c: CallbackQuery):
+    run("REPLACE INTO settings VALUES(?,?)", "ref_repeat", "0" if gset("ref_repeat") != "0" else "1"); await refset(c)
 
 
 # ---------- To'lov: rekvizit, chek, tasdiqlash ----------
@@ -335,6 +428,7 @@ def cancel_order(oid):
     if not o or o["status"] == "cancelled": return
     if o["pay"] == "balance" and o["paid"]: run("UPDATE tg_users SET balance=balance+? WHERE tg_id=?", o["total"], o["tg_id"])
     run("UPDATE orders SET status='cancelled', paid=0 WHERE id=?", oid)
+    if o["promo"]: run("UPDATE promos SET uses_left=uses_left+1 WHERE code=? AND uses_left IS NOT NULL", o["promo"])
     run("UPDATE payments SET status='cancelled' WHERE kind='order' AND ref=? AND status IN ('awaiting','checking')", oid)
 
 def order_text(o, u):
@@ -389,6 +483,7 @@ async def set_status(c: CallbackQuery):
     if st == "cancelled": cancel_order(oid)
     else: run("UPDATE orders SET status=? WHERE id=?", st, oid)
     o = q1("SELECT * FROM orders WHERE id=?", oid)
+    if st == "done": await ref_progress(o["tg_id"])
     try:
         if st == "done":
             await bot.send_message(o["tg_id"], f"🎉 Buyurtma #{oid} topshirildi! Tovarni baholang — boshqa xaridorlarga yordam bo'ladi ⭐",
@@ -441,9 +536,10 @@ def user_card(uid, page):
     t = q1(USQL + " WHERE t.tg_id=?", uid)
     if not t: return "Topilmadi", kbd([B("⬅️ Ro'yxat", f"users:{page}")])
     r = q1("SELECT phone FROM users WHERE tg_id=?", uid)
+    rf = q1("SELECT COUNT(*) a, COALESCE(SUM(counted),0) b FROM referrals WHERE inviter=?", uid)
     text = (f"👤 {mention(t)}\n🆔 <code>{uid}</code>\n📞 {esc(r['phone']) if r else '—'}\n"
             f"📅 Qo'shilgan: {time.strftime('%d.%m.%Y', time.localtime(t['joined'] or 0))}\n"
-            f"🛒 Buyurtmalar: <b>{t['cnt']}</b> ta, jami {fmt(t['sm'])}\n💰 Balans: <b>{fmt(t['balance'])}</b>\n"
+            f"🛒 Buyurtmalar: <b>{t['cnt']}</b> ta, jami {fmt(t['sm'])}\n💰 Balans: <b>{fmt(t['balance'])}</b>\n🤝 Taklif: {rf['a']} ta (hisoblangan {rf['b']})\n"
             f"{'🚫 Bloklangan' if t['blocked'] else '✅ Faol'}")
     return text, kbd([B("✅ Blokdan chiqarish" if t["blocked"] else "🚫 Bloklash", f"ub:{uid}:{page}")],
                      [B("➕ Balans qo'shish", f"bp:{uid}:{page}"), B("➖ Balans ayirish", f"bm:{uid}:{page}")],
@@ -666,7 +762,8 @@ async def api_me(request):
     await touch(u["id"], (f"{u.get('first_name', '')} {u.get('last_name', '')}").strip() or "Foydalanuvchi", u.get("username"))
     t = q1("SELECT * FROM tg_users WHERE tg_id=?", u["id"]); r = q1("SELECT * FROM users WHERE tg_id=?", u["id"])
     miss = [] if u["id"] in ADMINS else await unsubscribed(u["id"])
-    return ok(user=dict(r) if r else None, balance=t["balance"], blocked=bool(t["blocked"]),
+    ref = ref_stats(u["id"]); ref["link"] = f"https://t.me/{await botname()}?start=ref_{u['id']}"
+    return ok(user=dict(r) if r else None, balance=t["balance"], blocked=bool(t["blocked"]), ref=ref,
               likes=[x["pid"] for x in db.execute("SELECT pid FROM likes WHERE tg_id=?", (u["id"],))],
               unsub=[{"title": c["title"], "link": c["link"]} for c in miss])
 
@@ -693,14 +790,20 @@ async def api_reg_verify(request):
     run("UPDATE codes SET tries=tries+1 WHERE tg_id=?", u["id"])
     if not hmac.compare_digest(r["code"], str(b.get("code", ""))): return err("Kod noto'g'ri")
     if not name: return err("Ismingizni kiriting")
+    nn = re.sub(r"\D", "", r["phone"])[-9:]
+    for o in db.execute("SELECT phone FROM users WHERE tg_id!=?", (u["id"],)).fetchall():
+        if re.sub(r"\D", "", o["phone"] or "")[-9:] == nn: return err("Bu telefon raqam boshqa akkauntga ulangan")
     run("REPLACE INTO users VALUES(?,?,?,?)", u["id"], r["phone"], name, u.get("username"))
     run("DELETE FROM codes WHERE tg_id=?", u["id"])
     return ok(user=dict(q1("SELECT * FROM users WHERE tg_id=?", u["id"])))
 
 async def api_promo(request):
     b = await request.json()
+    u = check_init(b.get("initData", ""))
+    if not u: return err("auth", 401)
     r = q1("SELECT * FROM promos WHERE code=?", re.sub(r"\s", "", b.get("code", "")).upper())
-    return ok(code=r["code"], percent=r["percent"]) if r else err("Promo kod topilmadi", 404)
+    e = promo_check(r, u["id"])
+    return err(e, 404) if e else ok(code=r["code"], percent=r["percent"])
 
 async def api_order(request):
     b = await request.json(); u = check_init(b.get("initData", ""))
@@ -715,16 +818,20 @@ async def api_order(request):
         q = max(1, min(int(it["qty"]), 99)); sub += v["price"] * q
         items.append({"name": v["name"], "color": v["color"], "price": v["price"], "qty": q, "pid": v["product_id"]})
     if not items: return err("Savat bo'sh")
-    pr = q1("SELECT * FROM promos WHERE code=?", re.sub(r"\s", "", b.get("promo") or "").upper())
-    disc = sub * pr["percent"] // 100 if pr else 0; total = sub - disc
     for old in db.execute("SELECT id FROM orders WHERE tg_id=? AND status IN ('awaiting_location','awaiting_payment')", (u["id"],)).fetchall():
         cancel_order(old["id"])
+    code = re.sub(r"\s", "", b.get("promo") or "").upper(); pr = q1("SELECT * FROM promos WHERE code=?", code) if code else None
+    if code:
+        e = promo_check(pr, u["id"])
+        if e: return err(e)
+    disc = sub * pr["percent"] // 100 if pr else 0; total = sub - disc
     pay = "balance" if b.get("pay") == "balance" else "card"
     if pay == "balance":
         if db.execute("UPDATE tg_users SET balance=balance-? WHERE tg_id=? AND balance>=?", (total, u["id"], total)).rowcount == 0:
             db.commit(); return err("Balansingiz yetarli emas")
     cur = run("INSERT INTO orders(tg_id,items,subtotal,discount,total,promo,status,created,pay,paid) VALUES(?,?,?,?,?,?,?,?,?,?)",
               u["id"], json.dumps(items, ensure_ascii=False), sub, disc, total, pr["code"] if pr else None, "awaiting_location", time.time(), pay, 1 if pay == "balance" else 0)
+    if pr and pr["uses_left"] is not None: run("UPDATE promos SET uses_left=uses_left-1 WHERE code=?", pr["code"])
     kb = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="📍 Lokatsiyamni yuborish", request_location=True)]], resize_keyboard=True, one_time_keyboard=True)
     await bot.send_message(u["id"], f"🛒 Buyurtma #{cur.lastrowid} — {fmt(total)}\nYetkazib berish uchun pastdagi tugma orqali <b>aniq lokatsiyangizni</b> yuboring 👇", reply_markup=kb)
     return ok(id=cur.lastrowid)
