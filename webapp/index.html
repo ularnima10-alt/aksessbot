@@ -41,8 +41,8 @@ input:focus,textarea:focus{border-color:var(--pri);box-shadow:0 0 0 3px rgba(112
 .sum{display:flex;justify-content:space-between;margin:6px 0}
 nav{position:fixed;left:14px;right:14px;bottom:calc(10px + env(safe-area-inset-bottom,0px));height:66px;padding:6px;display:flex;border-radius:34px;background:var(--navbg);border:1px solid var(--glass-b);-webkit-backdrop-filter:blur(26px) saturate(190%);backdrop-filter:blur(26px) saturate(190%);box-shadow:0 10px 30px rgba(0,0,0,.18),inset 0 1px 0 rgba(255,255,255,.6);z-index:4}
 nav:empty{display:none}
-.pill{position:absolute;top:6px;bottom:6px;left:6px;width:calc((100% - 12px)/4);border-radius:28px;background:var(--pill);border:1px solid var(--glass-b);box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 14px rgba(0,0,0,.08);transition:transform .4s cubic-bezier(.34,1.4,.5,1)}
-.tab{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:11px;color:var(--hint);cursor:pointer;position:relative;z-index:1;transition:color .25s}
+.pill{position:absolute;top:6px;bottom:6px;left:6px;width:calc((100% - 12px)/5);border-radius:28px;background:var(--pill);border:1px solid var(--glass-b);box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 14px rgba(0,0,0,.08);transition:transform .4s cubic-bezier(.34,1.4,.5,1)}
+.tab{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:10.5px;color:var(--hint);cursor:pointer;position:relative;z-index:1;transition:color .25s}
 .tab.on{color:var(--pri);font-weight:600}
 .tab svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .tab i{position:absolute;top:3px;left:calc(50% + 6px);background:#ef4444;color:#fff;font:600 10px system-ui;border-radius:9px;padding:1px 5px;font-style:normal;display:none}
@@ -61,6 +61,11 @@ nav:empty{display:none}
 .thumbs{display:flex;gap:8px;overflow-x:auto;margin-top:8px}.thumbs img{width:56px;height:56px;border-radius:12px;object-fit:cover;border:2px solid transparent;flex:none;cursor:pointer}.thumbs img.on{border-color:var(--pri)}
 .rimg{width:90px;height:90px;object-fit:cover;border-radius:14px;margin-top:8px;cursor:pointer}.rimg.full{width:100%;height:auto;max-height:60vh;object-fit:contain}
 .rstars{margin:12px 0}.rstars span{font-size:38px;color:var(--line);cursor:pointer;padding-right:4px}.rstars span.on{color:#f5a623}
+.card{position:relative}.imgw{position:relative}
+.heart{position:absolute;top:8px;right:8px;width:36px;height:36px;border-radius:50%;border:1px solid var(--glass-b);background:var(--glass);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);display:flex;align-items:center;justify-content:center;cursor:pointer;z-index:2;color:var(--hint);padding:0;box-shadow:var(--sh)}
+.heart svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linejoin:round}
+.heart.on{color:#ef4444}.heart.on svg{fill:#ef4444;animation:pop .3s}
+@keyframes pop{50%{transform:scale(1.35)}}
 </style>
 </head>
 <body>
@@ -74,7 +79,7 @@ const INIT=tg.initData,$=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fmt=n=>String(n).replace(/\B(?=(\d{3})+(?!\d))/g," ")+" so'm";
 const ls={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
-let DATA={products:[],order_username:"uzmnv"},ME=null,BAL=0,PAY="card",GATE={},cart=ls.get("cart",{}),promo=null,view="home",filter="Hammasi",q="",VM={};
+let DATA={products:[],order_username:"uzmnv"},ME=null,BAL=0,LIKES=new Set(),PAY="card",GATE={},cart=ls.get("cart",{}),promo=null,view="home",filter="Hammasi",q="",VM={};
 const api=(p,b={})=>fetch("/api/"+p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:INIT,...b})}).then(r=>r.json()).catch(()=>({error:"Tarmoq xatosi"}));
 function toast(t){const e=$("toast");e.textContent=t;e.style.display="block";clearTimeout(toast.t);toast.t=setTimeout(()=>e.style.display="none",2200)}
 function setTheme(t){document.documentElement.dataset.theme=t;ls.set("theme",t);try{const c=t==="dark"?"#0b0b0f":"#ffffff";tg.setHeaderColor(c);tg.setBackgroundColor(c)}catch(e){}}
@@ -87,7 +92,7 @@ async function load(){
   try{DATA=await(await fetch("/api/products")).json()}catch(e){}
   VM={};DATA.products.forEach(p=>p.variants.forEach(v=>VM[v.id]={p,v}));
   Object.keys(cart).forEach(k=>{if(!VM[k])delete cart[k]});saveCart();
-  const r=await api("me");ME=r.user||null;BAL=r.balance||0;GATE=r;if(new URLSearchParams(location.search).get("r"))view="orders";render();
+  const r=await api("me");ME=r.user||null;BAL=r.balance||0;LIKES=new Set(r.likes||[]);GATE=r;if(new URLSearchParams(location.search).get("r"))view="orders";render();
 }
 function go(v){
   const a=TABS.findIndex(t=>t[0]===view),b=TABS.findIndex(t=>t[0]===v);view=v;render();window.scrollTo(0,0);
@@ -99,6 +104,7 @@ function gate(){
   if(g.unsub&&g.unsub.length){$("nav").innerHTML="";$("app").innerHTML=`<div class="box" style="text-align:center;margin-top:40px"><div style="font-size:48px">📢</div><h2>Kechirasiz, siz kanallarga obuna bo'lmagansiz</h2><p class="hint">Do'kondan foydalanish uchun obuna bo'ling:</p>${g.unsub.map(c=>`<button class="btn sec" onclick="tg.openTelegramLink('${c.link}')">${esc(c.title)}</button>`).join("")}<button class="btn" onclick="load()">✅ Tekshirish</button></div>`;return true}
   return false}
 const TABS=[["home","Asosiy",'<svg viewBox="0 0 24 24"><path d="M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>'],
+ ["fav","Yoqtirishlar",'<svg viewBox="0 0 24 24"><path d="M12 21s-7.5-4.6-9.5-9.2C1.1 8.5 3 5 6.5 5c2 0 3.5 1.1 5.5 3 2-1.9 3.5-3 5.5-3C21 5 22.9 8.5 21.5 11.8 19.5 16.4 12 21 12 21z"/></svg>'],
  ["cart","Savat",'<svg viewBox="0 0 24 24"><circle cx="9" cy="20" r="1.4"/><circle cx="18" cy="20" r="1.4"/><path d="M2 3h3l2.7 12.5a1 1 0 0 0 1 .8h8.9a1 1 0 0 0 1-.8L20 8H6"/></svg>'],
  ["orders","Buyurtmalar",'<svg viewBox="0 0 24 24"><path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>'],
  ["me","Profil",'<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7"/></svg>']];
@@ -111,7 +117,7 @@ function navRender(){
 function render(){
   if(gate())return;
   navRender();
-  ({home:vHome,cart:vCart,orders:vOrders,me:vMe})[view]();
+  ({home:vHome,fav:vFav,cart:vCart,orders:vOrders,me:vMe})[view]();
 }
 /* ---------- Asosiy ---------- */
 function vHome(){
@@ -125,11 +131,27 @@ function ctl(p){
   const v=p.variants[0],q=cart[v.id]||0;
   return q?`<div class="step cardstep"><button onclick="chg2(${v.id},-1)">−</button>${q}<button onclick="chg2(${v.id},1)">+</button></div>`:`<button class="addbtn" onclick="quick(${v.id})">🛒 Savatga</button>`;
 }
-function quick(id){cart[id]=(cart[id]||0)+1;saveCart();navRender();grid();toast("Savatga qo'shildi ✅")}
-function chg2(id,d){cart[id]=(cart[id]||0)+d;if(cart[id]<=0)delete cart[id];saveCart();navRender();grid()}
+function quick(id){cart[id]=(cart[id]||0)+1;saveCart();navRender();refreshGrid();toast("Savatga qo'shildi ✅")}
+function chg2(id,d){cart[id]=(cart[id]||0)+d;if(cart[id]<=0)delete cart[id];saveCart();navRender();refreshGrid()}
+const HEART='<svg viewBox="0 0 24 24"><path d="M12 21s-7.5-4.6-9.5-9.2C1.1 8.5 3 5 6.5 5c2 0 3.5 1.1 5.5 3 2-1.9 3.5-3 5.5-3C21 5 22.9 8.5 21.5 11.8 19.5 16.4 12 21 12 21z"/></svg>';
+const heartBtn=pid=>`<button class="heart${LIKES.has(pid)?" on":""}" data-p="${pid}" onclick="toggleLike(${pid},event)">${HEART}</button>`;
+async function toggleLike(pid,ev){
+  ev.stopPropagation();
+  const on=!LIKES.has(pid),mark=v=>document.querySelectorAll(`.heart[data-p="${pid}"]`).forEach(e=>e.classList.toggle("on",v));
+  on?LIKES.add(pid):LIKES.delete(pid);mark(on);
+  if(view==="fav"&&!on&&$("sheet").style.display!=="block")vFav();
+  const r=await api("like",{pid,on});
+  if(!r.ok){on?LIKES.delete(pid):LIKES.add(pid);mark(!on);toast(r.error||"Xato")}
+}
+function cardHTML(p){return`<div class="card"><div onclick="openP(${p.id})"><img src="${p.variants[0].img}" loading="lazy"><div class="b">${esc(p.name)}<small>${esc(p.type)} · ${p.variants.length} xil</small>${p.rcount?`<div class="stars">${stars(p.rating)} <span class="hint">${p.rating} (${p.rcount})</span></div>`:""}<span class="price">${fmt(p.variants[0].price)}</span></div></div>${heartBtn(p.id)}${ctl(p)}</div>`}
+function refreshGrid(){if(view==="home")grid();else if(view==="fav")vFav()}
+function vFav(){
+  const l=DATA.products.filter(p=>LIKES.has(p.id));
+  $("app").innerHTML=`<h2>Yoqtirishlar</h2>`+(l.length?`<div class="grid">${l.map(cardHTML).join("")}</div>`:`<div class="box" style="text-align:center;margin-top:40px"><div style="font-size:44px">🤍</div><p class="hint" style="margin-top:8px">Hali hech narsa yoqtirmagansiz.<br>Tovardagi ♡ belgisini bosing.</p></div>`);
+}
 function grid(){
   const l=DATA.products.filter(p=>(filter==="Hammasi"||p.type===filter)&&p.name.toLowerCase().includes(q.toLowerCase()));
-  $("g").innerHTML=l.length?l.map(p=>`<div class="card"><div onclick="openP(${p.id})"><img src="${p.variants[0].img}" loading="lazy"><div class="b">${esc(p.name)}<small>${esc(p.type)} · ${p.variants.length} xil</small>${p.rcount?`<div class="stars">${stars(p.rating)} <span class="hint">${p.rating} (${p.rcount})</span></div>`:""}<span class="price">${fmt(p.variants[0].price)}</span></div></div>${ctl(p)}</div>`).join(""):`<p class="hint" style="grid-column:1/3;text-align:center;margin-top:40px">Tovar topilmadi</p>`;
+  $("g").innerHTML=l.length?l.map(cardHTML).join(""):`<p class="hint" style="grid-column:1/3;text-align:center;margin-top:40px">Tovar topilmadi</p>`;
 }
 function loadReviews(pid){
   const put=l=>{const e=$("rv");if(!e)return;e.innerHTML=l.length?l.map(r=>`<div class="box"><div class="sum"><b>${esc(r.name)}</b><span class="hint">${r.date}</span></div><div class="stars">${stars(r.rating)}</div>${r.text?`<p style="margin-top:6px">${esc(r.text)}</p>`:""}${r.img?`<img class="rimg" src="${r.img}" onclick="this.classList.toggle('full')">`:""}</div>`).join(""):`<p class="hint">Hali sharh yo'q</p>`};
@@ -140,14 +162,14 @@ function openP(id){
   const p=DATA.products.find(x=>x.id===id);let cur=0,gi=0;const s=$("sheet");s.style.display="block";
   tg.BackButton.show();tg.BackButton.onClick(closeS);
   const draw=()=>{const v=p.variants[cur];
-    s.innerHTML=`<img class="big" src="${v.imgs[gi]}"><div class="thumbs" id="th"></div><h2 style="margin-top:12px">${esc(p.name)}</h2><div class="hint">${esc(p.type)}</div>${p.rcount?`<div class="stars">${stars(p.rating)} <span class="hint">${p.rating} · ${p.rcount} ta sharh</span></div>`:""}<div class="price" style="font-size:22px;margin:8px 0">${fmt(v.price)}</div><div class="hint">Rang:</div><div class="chips" id="vc"></div><button class="btn" id="add">🛒 Savatga qo'shish</button><button class="btn sec" onclick="closeS()">Orqaga</button><h2 style="margin-top:20px">Sharhlar</h2><div id="rv"><p class="hint">Yuklanmoqda…</p></div>`;
+    s.innerHTML=`<div class="imgw"><img class="big" src="${v.imgs[gi]}">${heartBtn(p.id)}</div><div class="thumbs" id="th"></div><h2 style="margin-top:12px">${esc(p.name)}</h2><div class="hint">${esc(p.type)}</div>${p.rcount?`<div class="stars">${stars(p.rating)} <span class="hint">${p.rating} · ${p.rcount} ta sharh</span></div>`:""}<div class="price" style="font-size:22px;margin:8px 0">${fmt(v.price)}</div><div class="hint">Rang:</div><div class="chips" id="vc"></div><button class="btn" id="add">🛒 Savatga qo'shish</button><button class="btn sec" onclick="closeS()">Orqaga</button><h2 style="margin-top:20px">Sharhlar</h2><div id="rv"><p class="hint">Yuklanmoqda…</p></div>`;
     if(v.imgs.length>1)v.imgs.forEach((im,i)=>{const t=document.createElement("img");t.src=im;t.className=i===gi?"on":"";t.onclick=()=>{gi=i;draw()};$("th").appendChild(t)});
     p.variants.forEach((x,i)=>{const c=document.createElement("div");c.className="chip"+(i===cur?" on":"");c.textContent=x.color;c.onclick=()=>{cur=i;gi=0;draw()};$("vc").appendChild(c)});
-    $("add").onclick=()=>{cart[v.id]=(cart[v.id]||0)+1;saveCart();navRender();if(view==="home")grid();toast("Savatga qo'shildi ✅")};
+    $("add").onclick=()=>{cart[v.id]=(cart[v.id]||0)+1;saveCart();navRender();refreshGrid();toast("Savatga qo'shildi ✅")};
     loadReviews(p.id);
   };draw();
 }
-function closeS(){$("sheet").style.display="none";tg.BackButton.hide();tg.BackButton.offClick(closeS)}
+function closeS(){$("sheet").style.display="none";tg.BackButton.hide();tg.BackButton.offClick(closeS);if(view==="fav")vFav()}
 /* ---------- Savat ---------- */
 function totals(){let sub=0;Object.entries(cart).forEach(([id,q])=>sub+=VM[id].v.price*q);const d=promo?Math.floor(sub*promo.percent/100):0;return{sub,d,total:sub-d}}
 function vCart(){
