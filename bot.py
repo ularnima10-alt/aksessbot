@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS tg_users(tg_id INTEGER PRIMARY KEY, name TEXT, userna
 CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, tg_id INTEGER, kind TEXT, ref INTEGER, amount INTEGER, status TEXT, file_id TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS channels(chat TEXT PRIMARY KEY, title TEXT, link TEXT);
+CREATE TABLE IF NOT EXISTS likes(tg_id INTEGER, pid INTEGER, created REAL, PRIMARY KEY(tg_id, pid));
 CREATE TABLE IF NOT EXISTS photos(id INTEGER PRIMARY KEY, variant_id INTEGER, file_id TEXT);
 CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, pid INTEGER, order_id INTEGER, tg_id INTEGER, name TEXT,
   rating INTEGER, text TEXT, file_id TEXT, created REAL, UNIQUE(order_id, pid));
@@ -253,7 +254,7 @@ async def list_products(c: CallbackQuery):
 async def delete(c: CallbackQuery):
     pid = int(c.data.split(":")[1])
     run("DELETE FROM photos WHERE variant_id IN (SELECT id FROM variants WHERE product_id=?)", pid)
-    run("DELETE FROM reviews WHERE pid=?", pid); run("DELETE FROM variants WHERE product_id=?", pid); run("DELETE FROM products WHERE id=?", pid)
+    run("DELETE FROM reviews WHERE pid=?", pid); run("DELETE FROM likes WHERE pid=?", pid); run("DELETE FROM variants WHERE product_id=?", pid); run("DELETE FROM products WHERE id=?", pid)
     await c.message.edit_text("O'chirildi 🗑"); await c.answer()
 
 
@@ -666,6 +667,7 @@ async def api_me(request):
     t = q1("SELECT * FROM tg_users WHERE tg_id=?", u["id"]); r = q1("SELECT * FROM users WHERE tg_id=?", u["id"])
     miss = [] if u["id"] in ADMINS else await unsubscribed(u["id"])
     return ok(user=dict(r) if r else None, balance=t["balance"], blocked=bool(t["blocked"]),
+              likes=[x["pid"] for x in db.execute("SELECT pid FROM likes WHERE tg_id=?", (u["id"],))],
               unsub=[{"title": c["title"], "link": c["link"]} for c in miss])
 
 async def api_reg_send(request):
@@ -766,6 +768,17 @@ async def api_help(request):
         except Exception: pass
     return ok()
 
+async def api_like(request):
+    b = await request.json(); u = check_init(b.get("initData", ""))
+    if not u: return err("auth", 401)
+    try: pid = int(b["pid"])
+    except Exception: return err("Ma'lumot noto'g'ri")
+    if b.get("on"):
+        if not q1("SELECT 1 FROM products WHERE id=?", pid): return err("Tovar topilmadi")
+        run("INSERT OR IGNORE INTO likes(tg_id,pid,created) VALUES(?,?,?)", u["id"], pid, time.time())
+    else: run("DELETE FROM likes WHERE tg_id=? AND pid=?", u["id"], pid)
+    return ok()
+
 async def api_img(request):
     fid = request.match_info["fid"]; path = os.path.join("cache", re.sub(r"[^\w-]", "_", fid))
     if not os.path.exists(path):
@@ -816,7 +829,7 @@ async def main():
     app.add_routes([web.get("/", index), web.get("/health", health), web.get("/api/products", api_products), web.get("/img/{fid}", api_img),
                     web.post("/api/me", api_me), web.post("/api/reg/send", api_reg_send), web.post("/api/reg/verify", api_reg_verify),
                     web.post("/api/promo", api_promo), web.post("/api/order", api_order), web.post("/api/orders", api_orders),
-                    web.post("/api/topup", api_topup), web.post("/api/help", api_help), web.post("/api/review", api_review),
+                    web.post("/api/topup", api_topup), web.post("/api/help", api_help), web.post("/api/review", api_review), web.post("/api/like", api_like),
                     web.get(r"/api/reviews/{pid:\d+}", api_reviews)])
     runner = web.AppRunner(app); await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
